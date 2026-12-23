@@ -1,0 +1,539 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index 999b2fc6..ee0c5497 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -180,6 +180,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         interface/A32/coprocessor.h
+         interface/A32/coprocessor_util.h
+         interface/A32/disassembler.h
++        interface/A32/block_file.h
+         interface/A32/shared_blocks.h
+         ir/opt/a32_constant_memory_reads_pass.cpp
+         ir/opt/a32_get_set_elimination_pass.cpp
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index bb611d20..31cf42ce 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -9,6 +9,7 @@
+ #include <cstring>
+ #include <memory>
+ #include <optional>
++#include <span>
+ #include <utility>
+ #include <vector>
+ 
+@@ -24,6 +25,7 @@
+ #include "dynarmic/common/fp/fpcr.h"
+ #include "dynarmic/frontend/A32/a32_location_descriptor.h"
+ #include "dynarmic/frontend/A32/translate/a32_translate.h"
++#include "dynarmic/interface/A32/block_file.h"
+ #include "dynarmic/interface/A32/config.h"
+ #include "dynarmic/interface/A32/shared_blocks.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
+@@ -250,9 +252,62 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+         : AddressSpace(conf.code_cache_size)
+         , conf(conf) {
++    write_counts = conf.global_monitor ? mcl::bit_cast<u64>(conf.global_monitor->WriteCounts()) : 0;
+     EmitPrelude();
+ }
+ 
++// Little-endian numbers in the bytes of a block kept in a file (UserConfig::block_file).
++class ByteWriter {
++public:
++    explicit ByteWriter(std::vector<u8>& out)
++            : out(out) {}
++
++    template<typename T>
++    void Put(T value) {
++        for (size_t i = 0; i < sizeof(T); ++i) {
++            out.push_back(static_cast<u8>(static_cast<u64>(value) >> (8 * i)));
++        }
++    }
++
++private:
++    std::vector<u8>& out;
++};
++
++// And out of them again, with every length checked against what there is: bytes that were damaged cannot be read beyond.
++class ByteReader {
++public:
++    explicit ByteReader(std::span<const u8> in)
++            : in(in) {}
++
++    template<typename T>
++    bool Get(T& value) {
++        if (in.size() - at < sizeof(T)) {
++            return false;
++        }
++        u64 v = 0;
++        for (size_t i = 0; i < sizeof(T); ++i) {
++            v |= static_cast<u64>(in[at + i]) << (8 * i);
++        }
++        at += sizeof(T);
++        value = static_cast<T>(v);
++        return true;
++    }
++
++    std::span<const u8> Take(size_t size) {
++        if (in.size() - at < size) {
++            return {};
++        }
++        at += size;
++        return in.subspan(at - size, size);
++    }
++
++    bool AtEnd() const { return at == in.size(); }
++
++private:
++    std::span<const u8> in;
++    size_t at = 0;
++};
++
+ // All that a translation asks the callbacks, in order, with the answers.
+ class TranslationReads {
+ public:
+@@ -296,6 +351,51 @@ public:
+ 
+     size_t Bytes() const { return reads.capacity() * sizeof(Read); }
+ 
++    // As bytes: the number of reads, then each as its kind and whether it was answered in one byte, the address, and the
++    // answer in four bytes, eight for Read64.
++    void Put(ByteWriter& out) const {
++        out.Put(static_cast<u32>(reads.size()));
++        for (const Read& read : reads) {
++            out.Put(static_cast<u8>(static_cast<u8>(read.kind) | (read.answered ? 0x10 : 0)));
++            out.Put(read.vaddr);
++            if (read.kind == Kind::Read64) {
++                out.Put(read.answer);
++            } else {
++                out.Put(static_cast<u32>(read.answer));
++            }
++        }
++    }
++
++    static std::optional<TranslationReads> Get(ByteReader& in) {
++        u32 count = 0;
++        if (!in.Get(count)) {
++            return std::nullopt;
++        }
++        TranslationReads result;
++        for (u32 i = 0; i < count; ++i) {
++            u8 head = 0;
++            A32::VAddr vaddr = 0;
++            if (!in.Get(head) || !in.Get(vaddr) || (head & 0x0f) > static_cast<u8>(Kind::Read64) || (head & ~0x1f) != 0) {
++                return std::nullopt;
++            }
++            const Kind kind = static_cast<Kind>(head & 0x0f);
++            u64 answer = 0;
++            if (kind == Kind::Read64) {
++                if (!in.Get(answer)) {
++                    return std::nullopt;
++                }
++            } else {
++                u32 answer32 = 0;
++                if (!in.Get(answer32)) {
++                    return std::nullopt;
++                }
++                answer = answer32;
++            }
++            result.reads.push_back({answer, vaddr, kind, (head & 0x10) != 0});
++        }
++        return result;
++    }
++
+ private:
+     struct Read {
+         u64 answer;
+@@ -356,6 +456,113 @@ struct A32AddressSpace::KeptBlock final : A32::SharedBlocks::Block {
+               + info.block_relocations.size() * sizeof(BlockRelocation) + info.fastmem_patch_info.size() * sizeof(info.fastmem_patch_info[0]);
+     }
+ 
++    // One read from a file: its code is not in a code cache, and the place where a fault goes on is counted from its start.
++    // Its memory is counted as the other's, for SharedBlocks, which keeps it too once another thread has asked for it.
++    KeptBlock(TranslationReads reads, IR::LocationDescriptor end_location, const EmittedBlockInfo& info, std::vector<std::byte> code)
++            : reads(std::move(reads)), end_location(end_location), info(info), code(std::move(code)) {
++        bytes = sizeof(*this) + this->reads.Bytes() + this->code.size() + info.relocations.size() * sizeof(Relocation)
++              + info.block_relocations.size() * sizeof(BlockRelocation) + info.fastmem_patch_info.size() * sizeof(info.fastmem_patch_info[0]);
++    }
++
++    // A block as UserConfig::block_file keeps it: the end location; the reads; the code's size; the relocations, the links to
++    // blocks and the places of fastmem accesses, each list with its length first; and the code. Where Link writes, the code
++    // is zero, and a place in the code is counted from its start, so that the bytes tell nothing of where the block was and
++    // a new translation of the same code gives the same bytes.
++    static std::vector<u8> ToBytes(const TranslationReads& reads, IR::LocationDescriptor end_location, const EmittedBlockInfo& info) {
++        std::vector<u8> bytes;
++        ByteWriter out{bytes};
++        out.Put(end_location.Value());
++        reads.Put(out);
++        out.Put(static_cast<u32>(info.size));
++        out.Put(static_cast<u32>(info.relocations.size()));
++        for (const Relocation& relocation : info.relocations) {
++            out.Put(static_cast<u32>(relocation.code_offset));
++            out.Put(static_cast<u8>(relocation.target));
++        }
++        out.Put(static_cast<u32>(info.block_relocations.size()));
++        for (const BlockRelocation& relocation : info.block_relocations) {
++            out.Put(relocation.target.Value());
++            out.Put(static_cast<u32>(relocation.code_offset));
++            out.Put(static_cast<u8>(relocation.type));
++        }
++        out.Put(static_cast<u32>(info.fastmem_patch_info.size()));
++        for (const auto& [offset, patch] : info.fastmem_patch_info) {
++            out.Put(static_cast<u32>(offset));
++            out.Put(std::get<0>(patch.marker).Value());
++            out.Put(static_cast<u32>(std::get<1>(patch.marker)));
++            out.Put(static_cast<u32>(patch.fc.call_pc - mcl::bit_cast<u64>(info.entry_point)));
++            out.Put(static_cast<u8>(patch.recompile));
++        }
++        const size_t code_at = bytes.size();
++        bytes.resize(code_at + info.size);
++        std::memcpy(bytes.data() + code_at, info.entry_point, info.size);
++        for (const Relocation& relocation : info.relocations) {
++            std::memset(bytes.data() + code_at + relocation.code_offset, 0, RelocationSize(relocation.target));
++        }
++        for (const BlockRelocation& relocation : info.block_relocations) {
++            std::memset(bytes.data() + code_at + relocation.code_offset, 0, BlockRelocationSize(relocation.type));
++        }
++        return bytes;
++    }
++
++    // The block of such bytes, or none when they are not one: every count and place has to fit in them and in the code.
++    // Shared, as SharedBlocks keeps blocks, so that the other threads can take it from there.
++    static std::shared_ptr<const KeptBlock> FromBytes(std::span<const u8> bytes) {
++        ByteReader in{bytes};
++        u64 end_value = 0;
++        if (!in.Get(end_value)) {
++            return nullptr;
++        }
++        std::optional<TranslationReads> reads = TranslationReads::Get(in);
++        u32 size = 0, count = 0;
++        // No translation comes near a megabyte: TakeOver keeps that much room.
++        if (!reads || !in.Get(size) || size == 0 || size >= 1024 * 1024 || !in.Get(count)) {
++            return nullptr;
++        }
++        EmittedBlockInfo info{};
++        info.size = size;
++        for (u32 i = 0; i < count; ++i) {
++            u32 offset = 0;
++            u8 target = 0;
++            if (!in.Get(offset) || !in.Get(target) || target > static_cast<u8>(LinkTarget::WriteCounts)
++                || u64{offset} + RelocationSize(static_cast<LinkTarget>(target)) > size) {
++                return nullptr;
++            }
++            info.relocations.push_back({static_cast<std::ptrdiff_t>(offset), static_cast<LinkTarget>(target)});
++        }
++        if (!in.Get(count)) {
++            return nullptr;
++        }
++        for (u32 i = 0; i < count; ++i) {
++            u64 target = 0;
++            u32 offset = 0;
++            u8 type = 0;
++            if (!in.Get(target) || !in.Get(offset) || !in.Get(type) || type > static_cast<u8>(BlockRelocationType::MoveToScratch1)
++                || u64{offset} + BlockRelocationSize(static_cast<BlockRelocationType>(type)) > size) {
++                return nullptr;
++            }
++            info.block_relocations.push_back({IR::LocationDescriptor{target}, static_cast<std::ptrdiff_t>(offset), static_cast<BlockRelocationType>(type)});
++        }
++        if (!in.Get(count)) {
++            return nullptr;
++        }
++        for (u32 i = 0; i < count; ++i) {
++            u32 offset = 0, index = 0, call = 0;
++            u64 location = 0;
++            u8 recompile = 0;
++            if (!in.Get(offset) || !in.Get(location) || !in.Get(index) || !in.Get(call) || !in.Get(recompile) || offset >= size || call > size || recompile > 1) {
++                return nullptr;
++            }
++            info.fastmem_patch_info.emplace_back(offset, FastmemPatchInfo{{IR::LocationDescriptor{location}, index}, FakeCall{call}, recompile != 0});
++        }
++        const std::span<const u8> code = in.Take(size);
++        if (code.size() != size || !in.AtEnd()) {
++            return nullptr;
++        }
++        const auto* first = reinterpret_cast<const std::byte*>(code.data());
++        return std::make_shared<const KeptBlock>(std::move(*reads), IR::LocationDescriptor{end_value}, info, std::vector<std::byte>(first, first + size));
++    }
++
+     const TranslationReads reads;
+     const IR::LocationDescriptor end_location;
+     const EmittedBlockInfo info;
+@@ -364,7 +571,7 @@ struct A32AddressSpace::KeptBlock final : A32::SharedBlocks::Block {
+ 
+ CodePtr A32AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     // A block in which an access of this Jit's does not go through fastmem is not as the others'.
+-    if (!conf.shared_blocks || fastmem_manager.IsMarked(descriptor)) {
++    if ((!conf.shared_blocks && !conf.block_file) || fastmem_manager.IsMarked(descriptor)) {
+         return AddressSpace::GetOrEmit(descriptor);
+     }
+     if (CodePtr block_entry = Get(descriptor)) {
+@@ -372,14 +579,36 @@ CodePtr A32AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     }
+ 
+     bool seen = false;
+-    if (const auto block = conf.shared_blocks->Find(descriptor.Value(), seen)) {
+-        // A translation depends on nothing but the configuration, which is the same, and on what it reads. So with the same
+-        // answers it would come to the same code. Asking also tells the callbacks what this Jit has translated.
+-        if (const auto& kept = static_cast<const KeptBlock&>(*block); kept.reads.AreTheSame(*conf.callbacks)) {
+-            return TakeOver(descriptor, kept);
++    if (conf.shared_blocks) {
++        if (const auto block = conf.shared_blocks->Find(descriptor.Value(), seen)) {
++            // A translation depends on nothing but the configuration, which is the same, and on what it reads. So with the same
++            // answers it would come to the same code. Asking also tells the callbacks what this Jit has translated.
++            if (const auto& kept = static_cast<const KeptBlock&>(*block); kept.reads.AreTheSame(*conf.callbacks)) {
++                return TakeOver(descriptor, kept);
++            }
++        }
++    }
++    // A block of an earlier run, taken on the same terms.
++    std::span<const u8> from_file;
++    if (conf.block_file) {
++        from_file = conf.block_file->Find(descriptor.Value());
++        if (!from_file.empty()) {
++            std::shared_ptr<const KeptBlock> kept = KeptBlock::FromBytes(from_file);
++            if (!kept || !kept->reads.AreTheSame(*conf.callbacks)) {
++                from_file = {};
++            } else if (!conf.block_file->Check()) {
++                conf.block_file->Taken(descriptor.Value());
++                const CodePtr entry = TakeOver(descriptor, *kept);
++                // Offered to the other threads as a block translated here is, once another one has asked for the location:
++                // they copy it from memory, as TakeOver links it alike, and do not read and check the file again.
++                if (seen && conf.shared_blocks) {
++                    conf.shared_blocks->Keep(descriptor.Value(), std::move(kept));
++                }
++                return entry;
++            }
+         }
+     }
+-    if (!seen) {
++    if (!seen && !conf.block_file) {
+         return AddressSpace::GetOrEmit(descriptor);
+     }
+ 
+@@ -388,9 +617,24 @@ CodePtr A32AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+     IR::Block ir_block = GenerateIR(descriptor, &callbacks);
+     const IR::LocationDescriptor end_location = ir_block.EndLocation();
+     // Coprocessors may have the address of something that belongs to one thread in the code.
+-    const bool has_own_addresses = std::any_of(ir_block.begin(), ir_block.end(), [](const IR::Inst& inst) { return inst.IsCoprocessorInstruction(); });
++    const bool has_thread_addresses = std::any_of(ir_block.begin(), ir_block.end(), [](const IR::Inst& inst) { return inst.IsCoprocessorInstruction(); });
+     const EmittedBlockInfo block_info = Emit(std::move(ir_block));
+-    if (!has_own_addresses) {
++    if (has_thread_addresses) {
++        return block_info.entry_point;
++    }
++    // One with an address of this process (own_addresses) is good for its other threads, and for no other run.
++    if (conf.block_file && !block_info.own_addresses) {
++        std::vector<u8> bytes = KeptBlock::ToBytes(reads, end_location, block_info);
++        if (from_file.empty()) {
++            conf.block_file->Keep(descriptor.Value(), std::move(bytes));
++        } else if (std::equal(bytes.begin(), bytes.end(), from_file.begin(), from_file.end())) {
++            conf.block_file->Taken(descriptor.Value());
++        } else {
++            conf.block_file->Mismatch(descriptor.Value());
++            conf.block_file->Keep(descriptor.Value(), std::move(bytes));
++        }
++    }
++    if (seen && conf.shared_blocks) {
+         conf.shared_blocks->Keep(descriptor.Value(), std::make_shared<KeptBlock>(std::move(reads), end_location, block_info));
+     }
+     return block_info.entry_point;
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index cf891b49..acc38dbe 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -283,6 +283,13 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+         case LinkTarget::GetTicksRemaining:
+             c.BL(prelude_info.get_ticks_remaining);
+             break;
++        case LinkTarget::WriteCounts:
++            // Always all four halves, in the four places the emitter left, whatever the address is.
++            c.MOVZ(Xscratch1, MovImm16(static_cast<u16>(write_counts), MovImm16Shift::SHL_0));
++            c.MOVK(Xscratch1, MovImm16(static_cast<u16>(write_counts >> 16), MovImm16Shift::SHL_16));
++            c.MOVK(Xscratch1, MovImm16(static_cast<u16>(write_counts >> 32), MovImm16Shift::SHL_32));
++            c.MOVK(Xscratch1, MovImm16(static_cast<u16>(write_counts >> 48), MovImm16Shift::SHL_48));
++            break;
+         default:
+             ASSERT_FALSE("Invalid relocation target");
+         }
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index eb6920c3..7d25c730 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -70,6 +70,8 @@ protected:
+     FakeCall FastmemCallback(u64 host_pc);
+ 
+     const size_t code_cache_size;
++    // Where the counts of exclusive stores are (LinkTarget::WriteCounts).
++    u64 write_counts = 0;
+     // How often the code was thrown away. Whatever holds addresses of emitted blocks has to let go of them when it changes.
+     u64 cache_clears = 0;
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 82121a8a..c72723c5 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -217,9 +217,17 @@ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const E
+         code.l(pass);
+     }
+ 
++    // Its own function, by its address in this process.
++    ebi.own_addresses = conf.very_verbose_debugging_output;
++
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+ 
++        // Coprocessors and host functions are called by their addresses in this process.
++        if (inst->IsCoprocessorInstruction() || inst->GetOpcode() == IR::Opcode::CallHostFunction) {
++            ebi.own_addresses = true;
++        }
++
+         switch (inst->GetOpcode()) {
+ #define OPCODE(name, type, ...)                    \
+     case IR::Opcode::name:                         \
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index c1ce9718..c7d1441c 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -86,8 +86,16 @@ enum class LinkTarget {
+     GetCNTPCT,
+     AddTicks,
+     GetTicksRemaining,
++    // Four instructions that put where the counts of exclusive stores are (EmitConfig::exclusive_write_counts) in Xscratch1:
++    // an address of this process, which a block kept for another run must not hold.
++    WriteCounts,
+ };
+ 
++// The bytes at a relocation that Link writes.
++constexpr std::size_t RelocationSize(LinkTarget target) {
++    return target == LinkTarget::WriteCounts ? 16 : 4;
++}
++
+ struct Relocation {
+     std::ptrdiff_t code_offset;
+     LinkTarget target;
+@@ -98,6 +106,11 @@ enum class BlockRelocationType {
+     MoveToScratch1,
+ };
+ 
++// The bytes at a link to a block that Link writes.
++constexpr std::size_t BlockRelocationSize(BlockRelocationType type) {
++    return type == BlockRelocationType::MoveToScratch1 ? 8 : 4;
++}
++
+ struct BlockRelocation {
+     IR::LocationDescriptor target;
+     std::ptrdiff_t code_offset;
+@@ -111,6 +124,9 @@ struct EmittedBlockInfo {
+     std::vector<BlockRelocation> block_relocations;
+     // By where in the block the access is. A block has few, and they are looked at only after a fault.
+     std::vector<std::pair<std::ptrdiff_t, FastmemPatchInfo>> fastmem_patch_info;
++    // The code calls a function of this process by its address (a fallback of the emitter's, a coprocessor's): good in this
++    // process only, so it is not kept for another run.
++    bool own_addresses = false;
+ };
+ 
+ struct EmitConfig {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index a00cdd72..5c274e02 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -720,7 +720,13 @@ const IR::Inst* SimpleExclusiveWrite(EmitContext& ctx, IR::Inst* load) {
+ void EmitWriteCountAddress(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xcount, oaknut::WReg Waddr, oaknut::XReg Xscratch) {
+     code.EOR(Xcount.toW(), Waddr, Waddr, LSR, ExclusiveMonitor::WRITE_COUNT_FOLD);
+     code.AND(Xcount.toW(), Xcount.toW(), ExclusiveMonitor::WRITE_COUNT_MASK);
+-    code.MOV(Xscratch, mcl::bit_cast<u64>(ctx.conf.exclusive_write_counts));
++    // The counts' address is the process's, so Link writes it, in Xscratch1 (LinkTarget::WriteCounts): a block kept for
++    // another run gets that run's.
++    ASSERT(Xscratch.index() == Xscratch1.index());
++    ctx.ebi.relocations.emplace_back(Relocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, LinkTarget::WriteCounts});
++    for (int i = 0; i < 4; ++i) {
++        code.NOP();
++    }
+     code.ADD(Xcount, Xscratch, Xcount);
+ }
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+index 6e2d1723..d7a10815 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_vector_floating_point.cpp
+@@ -270,6 +270,8 @@ static void EmitTwoOpFallbackWithoutRegAlloc(oaknut::CodeGenerator& code, EmitCo
+ 
+     ABI_PushRegisters(code, ABI_CALLER_SAVE & ~(1ull << Qresult.index()), stack_size);
+ 
++    // The function's address is this process's.
++    ctx.ebi.own_addresses = true;
+     code.MOV(Xscratch0, mcl::bit_cast<u64>(fn));
+     code.ADD(X0, SP, 0 * 16);
+     code.ADD(X1, SP, 1 * 16);
+diff --git a/src/dynarmic/interface/A32/block_file.h b/src/dynarmic/interface/A32/block_file.h
+new file mode 100644
+index 00000000..3b9475ee
+--- /dev/null
++++ b/src/dynarmic/interface/A32/block_file.h
+@@ -0,0 +1,41 @@
++/* This file is part of the dynarmic project.
++ * Copyright (c) 2025 MerryMage
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <span>
++#include <vector>
++
++namespace Dynarmic {
++namespace A32 {
++
++/// Translated blocks kept from one run of a program for the next (UserConfig::block_file). The back end hands a block over as
++/// bytes and asks for them again; where they are kept is the user's. A block from there is taken only after everything it was
++/// made from has been read again and found the same, as with SharedBlocks, and it holds no address of the process that made
++/// it. The bytes can only be read by the build of Dynarmic that wrote them: the user has to keep them apart by build and by
++/// configuration. Any thread may call any function at any time.
++class BlockFile {
++public:
++    virtual ~BlockFile() = default;
++
++    /// The bytes kept for a location, or none. They have to stay as they are, and readable, while this object lives.
++    virtual std::span<const std::uint8_t> Find(std::uint64_t location) = 0;
++
++    /// A block translated in this run, as the bytes that Find is to give for its location in the next. Called on the thread
++    /// that translated it, which waits meanwhile.
++    virtual void Keep(std::uint64_t location, std::vector<std::uint8_t>&& bytes) = 0;
++
++    /// The block that Find gave for a location runs.
++    virtual void Taken(std::uint64_t location) = 0;
++
++    /// For tests: a block that Find gives is translated anew as well, and its bytes compared with those it gave. The new
++    /// translation runs, and Mismatch is called where they differ.
++    virtual bool Check() const { return false; }
++    virtual void Mismatch(std::uint64_t) {}
++};
++
++}  // namespace A32
++}  // namespace Dynarmic
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 6c720488..f80eefbe 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -119,6 +119,7 @@ struct UserCallbacks : public TranslateCallbacks {
+     std::uint64_t GetTicksForCode(bool /*is_thumb*/, VAddr /*vaddr*/, std::uint32_t /*instruction*/) override { return 1; }
+ };
+ 
++class BlockFile;
+ class SharedBlocks;
+ 
+ struct UserConfig {
+@@ -132,6 +133,11 @@ struct UserConfig {
+     /// code_cache_size, and emit no code in the hooks of the callbacks. Only the arm64 backend makes use of it.
+     SharedBlocks* shared_blocks = nullptr;
+ 
++    /// Blocks kept from an earlier run of the program, and where to keep those of this one. A block whose code calls into the
++    /// process by an address, or in which an access of this Jit's has left fastmem, is not kept. The same conditions as for
++    /// shared_blocks hold for all runs that read the same blocks. Only the arm64 backend makes use of it.
++    BlockFile* block_file = nullptr;
++
+     /// Select the architecture version to use.
+     /// There are minor behavioural differences between versions.
+     ArchVersion arch_version = ArchVersion::v8;

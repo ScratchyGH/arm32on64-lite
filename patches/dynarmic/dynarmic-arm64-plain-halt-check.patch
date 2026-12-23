@@ -1,0 +1,41 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 909dde73..909d8ee4 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -22,6 +22,16 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ using namespace oaknut::util;
+ 
++// Goes to `halted` when someone wants this thread out of the emitted code. A plain load is enough: nothing is read on the
++// strength of the flag here, since `halted` leads to the dispatcher, which loads it once more with acquire semantics before
++// anything is done about the halt. It is seen as soon as with a load-acquire (the order of one address's values holds for
++// all loads, and every round of a loop loads it again), and a halt by a callback of this thread is seen at once, in the order
++// of the program. A load-acquire would hold back all the loads behind it, at every link of every loop.
++static void EmitCheckHalt(oaknut::CodeGenerator& code, oaknut::Label& halted) {
++    code.LDR(Wscratch0, Xhalt);
++    code.CBNZ(Wscratch0, halted);
++}
++
+ oaknut::Label EmitA32Cond(oaknut::CodeGenerator& code, EmitContext&, IR::Cond cond) {
+     oaknut::Label pass;
+     // TODO: Flags in host flags
+@@ -69,8 +79,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
+             code.B(LE, fail);
+             EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
+         } else {
+-            code.LDAR(Wscratch0, Xhalt);
+-            code.CBNZ(Wscratch0, fail);
++            EmitCheckHalt(code, fail);
+             EmitBlockLinkRelocation(code, ctx, terminal.next, BlockRelocationType::Branch);
+         }
+     }
+@@ -142,8 +151,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Ch
+ 
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::CheckHalt terminal, IR::LocationDescriptor initial_location, bool is_single_step) {
+     oaknut::Label fail;
+-    code.LDAR(Wscratch0, Xhalt);
+-    code.CBNZ(Wscratch0, fail);
++    EmitCheckHalt(code, fail);
+     EmitA32Terminal(code, ctx, terminal.else_, initial_location, is_single_step);
+     code.l(fail);
+     EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);

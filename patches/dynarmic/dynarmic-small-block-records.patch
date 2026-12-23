@@ -1,0 +1,330 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index ca4b3a86..f98c60fe 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -296,7 +296,7 @@ struct A32AddressSpace::KeptBlock final : A32::SharedBlocks::Block {
+     KeptBlock(TranslationReads reads, IR::LocationDescriptor end_location, const EmittedBlockInfo& info)
+             : reads(std::move(reads)), end_location(end_location), info(info), code(info.entry_point, info.entry_point + info.size) {
+         bytes = sizeof(*this) + this->reads.Bytes() + code.size() + info.relocations.size() * sizeof(Relocation)
+-              + info.block_relocations.size() * 128 + info.fastmem_patch_info.size() * 2 * sizeof(std::pair<std::ptrdiff_t, FastmemPatchInfo>);
++              + info.block_relocations.size() * sizeof(BlockRelocation) + info.fastmem_patch_info.size() * sizeof(info.fastmem_patch_info[0]);
+     }
+ 
+     const TranslationReads reads;
+@@ -351,8 +351,8 @@ CodePtr A32AddressSpace::TakeOver(IR::LocationDescriptor descriptor, const KeptB
+     std::memcpy(block_info.entry_point, kept.code.data(), kept.code.size());
+     code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(kept.code.size()));
+     // Where a fault goes on is in the block.
+-    for (auto iter = block_info.fastmem_patch_info.begin(); iter != block_info.fastmem_patch_info.end(); ++iter) {
+-        iter.value().fc.call_pc += mcl::bit_cast<u64>(block_info.entry_point) - mcl::bit_cast<u64>(kept.info.entry_point);
++    for (auto& [offset, patch] : block_info.fastmem_patch_info) {
++        patch.fc.call_pc += mcl::bit_cast<u64>(block_info.entry_point) - mcl::bit_cast<u64>(kept.info.entry_point);
+     }
+ 
+     Enter(descriptor, block_info);
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 908891bf..d8a4b5f8 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cstdio>
++#include <iterator>
+ 
+ #include <mcl/bit_cast.hpp>
+ 
+@@ -43,22 +44,15 @@ CodePtr AddressSpace::Get(IR::LocationDescriptor descriptor) {
+     return nullptr;
+ }
+ 
+-std::optional<IR::LocationDescriptor> AddressSpace::ReverseGetLocation(CodePtr host_pc) {
+-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
+-        // upper_bound locates the first value greater than host_pc, so we need to decrement
+-        --iter;
+-        return iter->second;
+-    }
+-    return std::nullopt;
++const AddressSpace::PlacedBlock* AddressSpace::BlockAt(CodePtr host_pc) const {
++    const auto iter = std::upper_bound(blocks.begin(), blocks.end(), host_pc, [](CodePtr pc, const PlacedBlock& block) { return pc < block.info.entry_point; });
++    // upper_bound locates the first one behind host_pc, so we need the one before it
++    return iter == blocks.begin() ? nullptr : &*std::prev(iter);
+ }
+ 
+-CodePtr AddressSpace::ReverseGetEntryPoint(CodePtr host_pc) {
+-    if (auto iter = reverse_block_entries.upper_bound(host_pc); iter != reverse_block_entries.begin()) {
+-        // upper_bound locates the first value greater than host_pc, so we need to decrement
+-        --iter;
+-        return iter->first;
+-    }
+-    return nullptr;
++std::optional<IR::LocationDescriptor> AddressSpace::ReverseGetLocation(CodePtr host_pc) {
++    const PlacedBlock* block = BlockAt(host_pc);
++    return block ? std::optional{block->location} : std::nullopt;
+ }
+ 
+ CodePtr AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
+@@ -98,8 +92,7 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+ 
+ void AddressSpace::ClearCache() {
+     block_entries.clear();
+-    reverse_block_entries.clear();
+-    block_infos.clear();
++    blocks.clear();
+     block_references.clear();
+     std::fill(fast_dispatch_table.begin(), fast_dispatch_table.end(), FastDispatchEntry{});
+     code.set_offset(prelude_info.end_of_prelude);
+@@ -135,10 +128,12 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+ 
+ void AddressSpace::Enter(IR::LocationDescriptor location, EmittedBlockInfo& block_info) {
+     ASSERT(block_entries.insert({location, block_info.entry_point}).second);
+-    ASSERT(reverse_block_entries.insert({block_info.entry_point, location}).second);
+-    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
++    ASSERT(blocks.empty() || blocks.back().info.entry_point < block_info.entry_point);
++    EmittedBlockInfo& kept = blocks.emplace_back(PlacedBlock{location, block_info}).info;
+ 
+-    Link(block_info);
++    Link(kept);
++    // Link was the only one to need these.
++    kept.relocations = std::vector<Relocation>{};
+     RelinkForDescriptor(location, block_info.entry_point);
+ 
+     mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+@@ -281,52 +276,56 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+         }
+     }
+ 
+-    for (auto [target_descriptor, list] : block_info.block_relocations) {
+-        block_references[target_descriptor].insert(block_info.entry_point);
+-        LinkBlockLinks(block_info.entry_point, Get(target_descriptor), list);
++    for (const BlockRelocation& relocation : block_info.block_relocations) {
++        auto& references = block_references[relocation.target];
++        // A block with more than one link to the same location is there once.
++        if (references.empty() || references.back() != &block_info) {
++            references.push_back(&block_info);
++        }
++        LinkBlock(block_info.entry_point, Get(relocation.target), relocation);
+     }
+ }
+ 
+-void AddressSpace::LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list) {
++void AddressSpace::LinkBlock(const CodePtr entry_point, const CodePtr target_ptr, const BlockRelocation& relocation) {
+     using namespace oaknut;
+     using namespace oaknut::util;
+ 
+-    for (auto [ptr_offset, type] : block_relocations_list) {
+-        CodeGenerator c{mem.ptr(), mem.ptr()};
+-        c.set_xptr(reinterpret_cast<u32*>(entry_point + ptr_offset));
+-
+-        switch (type) {
+-        case BlockRelocationType::Branch:
+-            if (target_ptr) {
+-                c.B((void*)target_ptr);
+-            } else {
+-                c.NOP();
+-            }
+-            break;
+-        case BlockRelocationType::MoveToScratch1:
+-            if (target_ptr) {
+-                c.ADRL(Xscratch1, (void*)target_ptr);
+-            } else {
+-                c.ADRL(Xscratch1, prelude_info.return_to_dispatcher);
+-            }
+-            break;
+-        default:
+-            ASSERT_FALSE("Invalid BlockRelocationType");
++    CodeGenerator c{mem.ptr(), mem.ptr()};
++    c.set_xptr(reinterpret_cast<u32*>(entry_point + relocation.code_offset));
++
++    switch (relocation.type) {
++    case BlockRelocationType::Branch:
++        if (target_ptr) {
++            c.B((void*)target_ptr);
++        } else {
++            c.NOP();
+         }
++        break;
++    case BlockRelocationType::MoveToScratch1:
++        if (target_ptr) {
++            c.ADRL(Xscratch1, (void*)target_ptr);
++        } else {
++            c.ADRL(Xscratch1, prelude_info.return_to_dispatcher);
++        }
++        break;
++    default:
++        ASSERT_FALSE("Invalid BlockRelocationType");
+     }
+ }
+ 
+ void AddressSpace::RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr) {
+-    for (auto code_ptr : block_references[target_descriptor]) {
+-        if (auto block_iter = block_infos.find(code_ptr); block_iter != block_infos.end()) {
+-            const EmittedBlockInfo& block_info = block_iter->second;
+-
+-            if (auto relocation_iter = block_info.block_relocations.find(target_descriptor); relocation_iter != block_info.block_relocations.end()) {
+-                LinkBlockLinks(block_info.entry_point, target_ptr, relocation_iter->second);
++    const auto references = block_references.find(target_descriptor);
++    if (references == block_references.end()) {
++        return;
++    }
++    for (const EmittedBlockInfo* block_info : references->second) {
++        for (const BlockRelocation& relocation : block_info->block_relocations) {
++            if (relocation.target == target_descriptor) {
++                LinkBlock(block_info->entry_point, target_ptr, relocation);
+             }
+-
+-            mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
+         }
++
++        mem.invalidate(reinterpret_cast<u32*>(block_info->entry_point), block_info->size);
+     }
+ }
+ 
+@@ -334,18 +333,14 @@ FakeCall AddressSpace::FastmemCallback(u64 host_pc) {
+     {
+         const auto host_ptr = mcl::bit_cast<CodePtr>(host_pc);
+ 
+-        const auto entry_point = ReverseGetEntryPoint(host_ptr);
+-        if (!entry_point) {
+-            goto fail;
+-        }
+-
+-        const auto block_info = block_infos.find(entry_point);
+-        if (block_info == block_infos.end()) {
++        const PlacedBlock* block = BlockAt(host_ptr);
++        if (!block) {
+             goto fail;
+         }
+ 
+-        const auto patch_entry = block_info->second.fastmem_patch_info.find(host_ptr - entry_point);
+-        if (patch_entry == block_info->second.fastmem_patch_info.end()) {
++        const auto& patches = block->info.fastmem_patch_info;
++        const auto patch_entry = std::find_if(patches.begin(), patches.end(), [offset = host_ptr - block->info.entry_point](const auto& patch) { return patch.first == offset; });
++        if (patch_entry == patches.end()) {
+             goto fail;
+         }
+ 
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 0c805f3c..4c5beba5 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -5,7 +5,7 @@
+ 
+ #pragma once
+ 
+-#include <map>
++#include <deque>
+ #include <optional>
+ #include <vector>
+ 
+@@ -35,9 +35,6 @@ public:
+     // Returns "most likely" LocationDescriptor assocated with the emitted code at that location
+     std::optional<IR::LocationDescriptor> ReverseGetLocation(CodePtr host_pc);
+ 
+-    // Returns "most likely" entry_point associated with the emitted code at that location
+-    CodePtr ReverseGetEntryPoint(CodePtr host_pc);
+-
+     CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+ 
+     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+@@ -67,7 +64,7 @@ protected:
+     /// Makes emitted code the block of its location, linked with the others.
+     void Enter(IR::LocationDescriptor location, EmittedBlockInfo& block);
+     void Link(EmittedBlockInfo& block);
+-    void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
++    void LinkBlock(const CodePtr entry_point, const CodePtr target_ptr, const BlockRelocation& relocation);
+     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+ 
+     FakeCall FastmemCallback(u64 host_pc);
+@@ -100,9 +97,17 @@ protected:
+     // A IR::LocationDescriptor will have one current CodePtr.
+     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
+     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
+-    std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
+-    tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
+-    tsl::robin_map<IR::LocationDescriptor, tsl::robin_set<CodePtr>> block_references;
++    // All blocks since the code was last thrown away, invalidated ones too, as they lie in the code cache: one after another.
++    // A deque, so that they stay where they are when there are more.
++    struct PlacedBlock {
++        IR::LocationDescriptor location;
++        EmittedBlockInfo info;
++    };
++    std::deque<PlacedBlock> blocks;
++    // The last block that starts at or before host_pc, or null.
++    const PlacedBlock* BlockAt(CodePtr host_pc) const;
++    // The blocks with links to a location, whether it has a block or not.
++    tsl::robin_map<IR::LocationDescriptor, std::vector<const EmittedBlockInfo*>> block_references;
+ 
+     ExceptionHandler exception_handler;
+     FastmemManager fastmem_manager;
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.cpp b/src/dynarmic/backend/arm64/emit_arm64.cpp
+index 509fb8f9..82121a8a 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -273,7 +273,7 @@ void EmitRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, LinkTarget li
+ }
+ 
+ void EmitBlockLinkRelocation(oaknut::CodeGenerator& code, EmitContext& ctx, const IR::LocationDescriptor& descriptor, BlockRelocationType type) {
+-    ctx.ebi.block_relocations[descriptor].emplace_back(BlockRelocation{code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
++    ctx.ebi.block_relocations.emplace_back(BlockRelocation{descriptor, code.xptr<CodePtr>() - ctx.ebi.entry_point, type});
+     switch (type) {
+     case BlockRelocationType::Branch:
+         code.NOP();
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index eca3c32c..66b3eef8 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -8,10 +8,10 @@
+ #include <array>
+ #include <cstddef>
+ #include <memory>
++#include <utility>
+ #include <vector>
+ 
+ #include <mcl/stdint.hpp>
+-#include <tsl/robin_map.h>
+ 
+ #include "dynarmic/backend/arm64/fastmem.h"
+ #include "dynarmic/interface/A32/coprocessor.h"
+@@ -95,6 +95,7 @@ enum class BlockRelocationType {
+ };
+ 
+ struct BlockRelocation {
++    IR::LocationDescriptor target;
+     std::ptrdiff_t code_offset;
+     BlockRelocationType type;
+ };
+@@ -103,8 +104,9 @@ struct EmittedBlockInfo {
+     CodePtr entry_point;
+     size_t size;
+     std::vector<Relocation> relocations;
+-    tsl::robin_map<IR::LocationDescriptor, std::vector<BlockRelocation>> block_relocations;
+-    tsl::robin_map<std::ptrdiff_t, FastmemPatchInfo> fastmem_patch_info;
++    std::vector<BlockRelocation> block_relocations;
++    // By where in the block the access is. A block has few, and they are looked at only after a fault.
++    std::vector<std::pair<std::ptrdiff_t, FastmemPatchInfo>> fastmem_patch_info;
+ };
+ 
+ struct EmitConfig {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index c17a3e6c..6b71e5ae 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -572,7 +572,7 @@ void FastmemEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::In
+     const auto fastmem_location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
+ 
+     ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
+-        ctx.ebi.fastmem_patch_info.emplace(
++        ctx.ebi.fastmem_patch_info.emplace_back(
+             fastmem_location - ctx.ebi.entry_point,
+             FastmemPatchInfo{
+                 .marker = marker,
+@@ -622,7 +622,7 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
+     const auto fastmem_location = EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
+ 
+     ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
+-        ctx.ebi.fastmem_patch_info.emplace(
++        ctx.ebi.fastmem_patch_info.emplace_back(
+             fastmem_location - ctx.ebi.entry_point,
+             FastmemPatchInfo{
+                 .marker = marker,

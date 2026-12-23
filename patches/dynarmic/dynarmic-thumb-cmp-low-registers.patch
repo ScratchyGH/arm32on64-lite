@@ -1,0 +1,15 @@
+diff --git a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+index 67a94a0e..0718532c 100644
+--- a/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
++++ b/src/dynarmic/frontend/A32/translate/impl/thumb16.cpp
+@@ -387,7 +387,9 @@ bool TranslatorVisitor::thumb16_ADD_reg_t2(bool d_n_hi, Reg m, Reg d_n_lo) {
+ // CMP <Rn>, <Rm>
+ bool TranslatorVisitor::thumb16_CMP_reg_t2(bool n_hi, Reg m, Reg n_lo) {
+     const Reg n = n_hi ? (n_lo + 8) : n_lo;
+-    if (n < Reg::R8 && m < Reg::R8) {
++    // Two low registers are UNPREDICTABLE in this encoding, and ARM cores run it as the compare it reads as: some
++    // libraries have it.
++    if (n < Reg::R8 && m < Reg::R8 && !options.define_unpredictable_behaviour) {
+         return UnpredictableInstruction();
+     }
+     if (n == Reg::PC || m == Reg::PC) {

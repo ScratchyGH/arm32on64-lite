@@ -1,0 +1,16 @@
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+index cca03ca..23bcad3 100644
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -257,6 +257,11 @@ void SigHandler::SigAction(int sig, siginfo_t* info, void* raw_context) {
+ #endif
+ 
+     struct sigaction* retry_sa = sig == SIGSEGV ? &sig_handler->old_sa_segv : &sig_handler->old_sa_bus;
++    // The earlier handler runs as the kernel would have run it, with the signals it asked to have blocked blocked as
++    // well; the return from this handler puts back the mask of the code that faulted. A crash reporter asks for all of
++    // them, so that no other signal cuts its waits for the dump short: on Android, with one let through, the process
++    // ended before the dump was taken, and no tombstone was written.
++    pthread_sigmask(SIG_BLOCK, &retry_sa->sa_mask, nullptr);
+     if (retry_sa->sa_flags & SA_SIGINFO) {
+         retry_sa->sa_sigaction(sig, info, raw_context);
+         return;

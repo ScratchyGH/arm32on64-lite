@@ -1,0 +1,121 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 88ef1e4..f643959 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -466,9 +466,20 @@ void InlinePageTableEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx
+     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+
+     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+-    EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++    const auto location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, location] {
++        // A page that is in the table can still fault (a file that was cut short). The code stays as it is.
++        ctx.ebi.fastmem_patch_info.emplace_back(
++            location - ctx.ebi.entry_point,
++            FastmemPatchInfo{
++                .marker = std::make_tuple(ctx.block.Location(), inst->GetName()),
++                .fc = FakeCall{
++                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++                },
++                .recompile = false,
++            });
+
+-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+         code.l(*fallback);
+         code.MOV(Xscratch0, Xaddr);
+         EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
+@@ -506,9 +517,20 @@ void InlinePageTableEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ct
+     SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
+
+     const auto [Xbase, Xoffset] = InlinePageTableEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
+-    EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++    const auto location = EmitMemoryStr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered);
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, location] {
++        // A page that is in the table can still fault (a file that was cut short). The code stays as it is.
++        ctx.ebi.fastmem_patch_info.emplace_back(
++            location - ctx.ebi.entry_point,
++            FastmemPatchInfo{
++                .marker = std::make_tuple(ctx.block.Location(), inst->GetName()),
++                .fc = FakeCall{
++                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++                },
++                .recompile = false,
++            });
+
+-    ctx.deferred_emits.emplace_back([&code, &ctx, inst, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end] {
+         code.l(*fallback);
+         if constexpr (bitsize == 128) {
+             code.MOV(Xscratch0, Xaddr);
+diff --git a/src/dynarmic/backend/exception_handler_posix.cpp b/src/dynarmic/backend/exception_handler_posix.cpp
+index 2d6d6ea..cca03ca 100644
+--- a/src/dynarmic/backend/exception_handler_posix.cpp
++++ b/src/dynarmic/backend/exception_handler_posix.cpp
+@@ -110,13 +110,12 @@ SigHandler::SigHandler() {
+         supports_fast_mem = false;
+         return;
+     }
+-#ifdef __APPLE__
++    // Linux raises it for a page of a file that has been cut short since it was mapped.
+     if (sigaction(SIGBUS, &sa, &old_sa_bus) != 0) {
+         fmt::print(stderr, "dynarmic: POSIX SigHandler: could not set SIGBUS handler\n");
+         supports_fast_mem = false;
+         return;
+     }
+-#endif
+ }
+
+ SigHandler::~SigHandler() {
+diff --git a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+index 272b896..8f65289 100644
+--- a/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
++++ b/src/dynarmic/backend/x64/emit_x64_memory.cpp.inc
+@@ -120,11 +120,22 @@ void AxxEmitX64::EmitMemoryRead(AxxEmitContext& ctx, IR::Inst* inst) {
+         // Use page table
+         ASSERT(conf.page_table);
+         const auto src_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+-        EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
++        const auto location = EmitReadMemoryMov<bitsize>(code, value_idx, src_ptr, ordered);
+
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {
+             code.L(*abort);
+             code.call(wrapped_fn);
++
++            // A page that is in the table can still fault (a file that was cut short). The code stays as it is.
++            fastmem_patch_info.emplace(
++                mcl::bit_cast<u64>(location),
++                FastmemPatchInfo{
++                    mcl::bit_cast<u64>(code.getCurr()),
++                    mcl::bit_cast<u64>(wrapped_fn),
++                    std::make_tuple(ctx.Location(), inst->GetName()),
++                    false,
++                });
++
+             EmitCheckMemoryAbort(ctx, inst, end.get());
+             code.jmp(*end, code.T_NEAR);
+         });
+@@ -207,11 +218,22 @@ void AxxEmitX64::EmitMemoryWrite(AxxEmitContext& ctx, IR::Inst* inst) {
+         // Use page table
+         ASSERT(conf.page_table);
+         const auto dest_ptr = EmitVAddrLookup(code, ctx, bitsize, *abort, vaddr);
+-        EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
++        const auto location = EmitWriteMemoryMov<bitsize>(code, dest_ptr, value_idx, ordered);
+
+         ctx.deferred_emits.emplace_back([=, this, &ctx] {
+             code.L(*abort);
+             code.call(wrapped_fn);
++
++            // A page that is in the table can still fault (a file that was cut short). The code stays as it is.
++            fastmem_patch_info.emplace(
++                mcl::bit_cast<u64>(location),
++                FastmemPatchInfo{
++                    mcl::bit_cast<u64>(code.getCurr()),
++                    mcl::bit_cast<u64>(wrapped_fn),
++                    std::make_tuple(ctx.Location(), inst->GetName()),
++                    false,
++                });
++
+             EmitCheckMemoryAbort(ctx, inst, end.get());
+             code.jmp(*end, code.T_NEAR);
+         });

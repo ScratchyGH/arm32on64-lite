@@ -1,0 +1,445 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index 79cc7393..999b2fc6 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -180,6 +180,7 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         interface/A32/coprocessor.h
+         interface/A32/coprocessor_util.h
+         interface/A32/disassembler.h
++        interface/A32/shared_blocks.h
+         ir/opt/a32_constant_memory_reads_pass.cpp
+         ir/opt/a32_get_set_elimination_pass.cpp
+     )
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 750b1ebc..fcb9780a 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -5,6 +5,16 @@
+ 
+ #include "dynarmic/backend/arm64/a32_address_space.h"
+ 
++#include <algorithm>
++#include <cstring>
++#include <memory>
++#include <optional>
++#include <utility>
++#include <vector>
++
++#include <mcl/assert.hpp>
++#include <mcl/bit_cast.hpp>
++
+ #include "dynarmic/backend/arm64/a32_jitstate.h"
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/devirtualize.h"
+@@ -15,6 +25,7 @@
+ #include "dynarmic/frontend/A32/a32_location_descriptor.h"
+ #include "dynarmic/frontend/A32/translate/a32_translate.h"
+ #include "dynarmic/interface/A32/config.h"
++#include "dynarmic/interface/A32/shared_blocks.h"
+ #include "dynarmic/interface/exclusive_monitor.h"
+ #include "dynarmic/ir/opt/passes.h"
+ 
+@@ -233,8 +244,178 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+     EmitPrelude();
+ }
+ 
++// All that a translation asks the callbacks, in order, with the answers.
++class TranslationReads {
++public:
++    enum class Kind : u8 { Code,
++                           IsReadOnly,
++                           Read8,
++                           Read16,
++                           Read32,
++                           Read64 };
++
++    void Add(Kind kind, A32::VAddr vaddr, std::optional<u64> answer) {
++        reads.push_back({answer.value_or(0), vaddr, kind, answer.has_value()});
++    }
++
++    // Whether these callbacks answer the same now.
++    bool AreTheSame(A32::UserCallbacks& callbacks) const {
++        return std::all_of(reads.begin(), reads.end(), [&callbacks](const Read& read) {
++            const std::optional<u64> answer = Ask(callbacks, read.kind, read.vaddr);
++            return answer.has_value() == read.answered && answer.value_or(0) == read.answer;
++        });
++    }
++
++    static std::optional<u64> Ask(A32::UserCallbacks& callbacks, Kind kind, A32::VAddr vaddr) {
++        switch (kind) {
++        case Kind::Code: {
++            const std::optional<u32> code = callbacks.MemoryReadCode(vaddr);
++            return code ? std::optional<u64>{*code} : std::nullopt;
++        }
++        case Kind::IsReadOnly:
++            return callbacks.IsReadOnlyMemory(vaddr);
++        case Kind::Read8:
++            return callbacks.MemoryRead8(vaddr);
++        case Kind::Read16:
++            return callbacks.MemoryRead16(vaddr);
++        case Kind::Read32:
++            return callbacks.MemoryRead32(vaddr);
++        default:
++            return callbacks.MemoryRead64(vaddr);
++        }
++    }
++
++    size_t Bytes() const { return reads.capacity() * sizeof(Read); }
++
++private:
++    struct Read {
++        u64 answer;
++        A32::VAddr vaddr;
++        Kind kind;
++        bool answered;
++    };
++    std::vector<Read> reads;
++};
++
++// The callbacks of a Jit for a translation whose reads are written down. A translation calls none of the others.
++class RecordingCallbacks final : public A32::UserCallbacks {
++public:
++    RecordingCallbacks(A32::UserCallbacks& callbacks, TranslationReads& reads)
++            : callbacks(callbacks), reads(reads) {}
++
++    std::optional<u32> MemoryReadCode(A32::VAddr vaddr) override {
++        const std::optional<u64> code = Ask(TranslationReads::Kind::Code, vaddr);
++        return code ? std::optional<u32>{static_cast<u32>(*code)} : std::nullopt;
++    }
++    bool IsReadOnlyMemory(A32::VAddr vaddr) override { return *Ask(TranslationReads::Kind::IsReadOnly, vaddr) != 0; }
++    u8 MemoryRead8(A32::VAddr vaddr) override { return static_cast<u8>(*Ask(TranslationReads::Kind::Read8, vaddr)); }
++    u16 MemoryRead16(A32::VAddr vaddr) override { return static_cast<u16>(*Ask(TranslationReads::Kind::Read16, vaddr)); }
++    u32 MemoryRead32(A32::VAddr vaddr) override { return static_cast<u32>(*Ask(TranslationReads::Kind::Read32, vaddr)); }
++    u64 MemoryRead64(A32::VAddr vaddr) override { return *Ask(TranslationReads::Kind::Read64, vaddr); }
++
++    bool PreCodeReadHook(bool is_thumb, A32::VAddr pc, A32::IREmitter& ir) override { return callbacks.PreCodeReadHook(is_thumb, pc, ir); }
++    void PreCodeTranslationHook(bool is_thumb, A32::VAddr pc, A32::IREmitter& ir) override { callbacks.PreCodeTranslationHook(is_thumb, pc, ir); }
++    u64 GetTicksForCode(bool is_thumb, A32::VAddr vaddr, u32 instruction) override { return callbacks.GetTicksForCode(is_thumb, vaddr, instruction); }
++
++    void MemoryWrite8(A32::VAddr, u8) override { UNREACHABLE(); }
++    void MemoryWrite16(A32::VAddr, u16) override { UNREACHABLE(); }
++    void MemoryWrite32(A32::VAddr, u32) override { UNREACHABLE(); }
++    void MemoryWrite64(A32::VAddr, u64) override { UNREACHABLE(); }
++    void InterpreterFallback(A32::VAddr, size_t) override { UNREACHABLE(); }
++    void CallSVC(u32) override { UNREACHABLE(); }
++    void ExceptionRaised(A32::VAddr, A32::Exception) override { UNREACHABLE(); }
++    void AddTicks(u64) override { UNREACHABLE(); }
++    u64 GetTicksRemaining() override { UNREACHABLE(); }
++
++private:
++    std::optional<u64> Ask(TranslationReads::Kind kind, A32::VAddr vaddr) {
++        const std::optional<u64> answer = TranslationReads::Ask(callbacks, kind, vaddr);
++        reads.Add(kind, vaddr, answer);
++        return answer;
++    }
++
++    A32::UserCallbacks& callbacks;
++    TranslationReads& reads;
++};
++
++// A block as it was emitted, and what it was made of. The code holds no address of its place in the code cache but those that
++// Link writes, so that a copy is linked like a new block.
++struct A32AddressSpace::KeptBlock final : A32::SharedBlocks::Block {
++    KeptBlock(TranslationReads reads, IR::LocationDescriptor end_location, const EmittedBlockInfo& info)
++            : reads(std::move(reads)), end_location(end_location), info(info), code(info.entry_point, info.entry_point + info.size) {
++        bytes = sizeof(*this) + this->reads.Bytes() + code.size() + info.relocations.size() * sizeof(Relocation)
++              + info.block_relocations.size() * 128 + info.fastmem_patch_info.size() * 2 * sizeof(std::pair<std::ptrdiff_t, FastmemPatchInfo>);
++    }
++
++    const TranslationReads reads;
++    const IR::LocationDescriptor end_location;
++    const EmittedBlockInfo info;
++    const std::vector<std::byte> code;
++};
++
++CodePtr A32AddressSpace::GetOrEmit(IR::LocationDescriptor descriptor) {
++    // A block in which an access of this Jit's does not go through fastmem is not as the others'.
++    if (!conf.shared_blocks || fastmem_manager.IsMarked(descriptor)) {
++        return AddressSpace::GetOrEmit(descriptor);
++    }
++    if (CodePtr block_entry = Get(descriptor)) {
++        return block_entry;
++    }
++
++    bool seen = false;
++    if (const auto block = conf.shared_blocks->Find(descriptor.Value(), seen)) {
++        // A translation depends on nothing but the configuration, which is the same, and on what it reads. So with the same
++        // answers it would come to the same code. Asking also tells the callbacks what this Jit has translated.
++        if (const auto& kept = static_cast<const KeptBlock&>(*block); kept.reads.AreTheSame(*conf.callbacks)) {
++            return TakeOver(descriptor, kept);
++        }
++    }
++    if (!seen) {
++        return AddressSpace::GetOrEmit(descriptor);
++    }
++
++    TranslationReads reads;
++    RecordingCallbacks callbacks{*conf.callbacks, reads};
++    IR::Block ir_block = GenerateIR(descriptor, &callbacks);
++    const IR::LocationDescriptor end_location = ir_block.EndLocation();
++    // Coprocessors may have the address of something that belongs to one thread in the code.
++    const bool has_own_addresses = std::any_of(ir_block.begin(), ir_block.end(), [](const IR::Inst& inst) { return inst.IsCoprocessorInstruction(); });
++    const EmittedBlockInfo block_info = Emit(std::move(ir_block));
++    if (!has_own_addresses) {
++        conf.shared_blocks->Keep(descriptor.Value(), std::make_shared<KeptBlock>(std::move(reads), end_location, block_info));
++    }
++    return block_info.entry_point;
++}
++
++CodePtr A32AddressSpace::TakeOver(IR::LocationDescriptor descriptor, const KeptBlock& kept) {
++    if (GetRemainingSize() < 1024 * 1024) {
++        ClearCache();
++    }
++
++    UnprotectCodeMemory();
++
++    EmittedBlockInfo block_info = kept.info;
++    block_info.entry_point = code.xptr<CodePtr>();
++    std::memcpy(block_info.entry_point, kept.code.data(), kept.code.size());
++    code.set_offset(code.offset() + static_cast<std::ptrdiff_t>(kept.code.size()));
++    // Where a fault goes on is in the block.
++    for (auto iter = block_info.fastmem_patch_info.begin(); iter != block_info.fastmem_patch_info.end(); ++iter) {
++        iter.value().fc.call_pc += mcl::bit_cast<u64>(block_info.entry_point) - mcl::bit_cast<u64>(kept.info.entry_point);
++    }
++
++    Enter(descriptor, block_info);
++    ProtectCodeMemory();
++
++    AddRange(descriptor, kept.end_location);
++    return block_info.entry_point;
++}
++
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.check_halt_on_memory_access});
++    return GenerateIR(descriptor, conf.callbacks);
++}
++
++IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor, A32::UserCallbacks* callbacks) const {
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.check_halt_on_memory_access});
+ 
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+@@ -243,7 +424,7 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+     }
+     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
+-        Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
++        Optimization::A32ConstantMemoryReads(ir_block, callbacks);
+         Optimization::ConstantPropagation(ir_block);
+         Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+     }
+@@ -552,8 +733,12 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+ }
+ 
+ void A32AddressSpace::RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo&) {
+-    const A32::LocationDescriptor descriptor{block.Location()};
+-    const A32::LocationDescriptor end_location{block.EndLocation()};
++    AddRange(block.Location(), block.EndLocation());
++}
++
++void A32AddressSpace::AddRange(IR::LocationDescriptor location, IR::LocationDescriptor end) {
++    const A32::LocationDescriptor descriptor{location};
++    const A32::LocationDescriptor end_location{end};
+     const auto range = boost::icl::discrete_interval<u32>::closed(descriptor.PC(), end_location.PC() - 1);
+     block_ranges.AddRange(range, descriptor);
+ }
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.h b/src/dynarmic/backend/arm64/a32_address_space.h
+index 3b9e9fb2..78ecc778 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.h
++++ b/src/dynarmic/backend/arm64/a32_address_space.h
+@@ -19,11 +19,20 @@ public:
+ 
+     IR::Block GenerateIR(IR::LocationDescriptor) const override;
+ 
++    /// As AddressSpace's, with blocks that another Jit translated where there are any (UserConfig::shared_blocks).
++    CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
++
+     void InvalidateCacheRanges(const boost::icl::interval_set<u32>& ranges);
+ 
+ protected:
+     friend class A32Core;
+ 
++    struct KeptBlock;
++
++    IR::Block GenerateIR(IR::LocationDescriptor, A32::UserCallbacks* callbacks) const;
++    CodePtr TakeOver(IR::LocationDescriptor descriptor, const KeptBlock& kept);
++    void AddRange(IR::LocationDescriptor location, IR::LocationDescriptor end_location);
++
+     void EmitPrelude();
+     EmitConfig GetEmitConfig() override;
+     void RegisterNewBasicBlock(const IR::Block& block, const EmittedBlockInfo& block_info) override;
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index da0ddcd4..78350213 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -125,14 +125,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+ 
+     EmittedBlockInfo block_info = EmitArm64(code, std::move(block), GetEmitConfig(), fastmem_manager);
+ 
+-    ASSERT(block_entries.insert({block.Location(), block_info.entry_point}).second);
+-    ASSERT(reverse_block_entries.insert({block_info.entry_point, block.Location()}).second);
+-    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
+-
+-    Link(block_info);
+-    RelinkForDescriptor(block.Location(), block_info.entry_point);
+-
+-    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++    Enter(block.Location(), block_info);
+     ProtectCodeMemory();
+ 
+     RegisterNewBasicBlock(block, block_info);
+@@ -140,6 +133,17 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+     return block_info;
+ }
+ 
++void AddressSpace::Enter(IR::LocationDescriptor location, EmittedBlockInfo& block_info) {
++    ASSERT(block_entries.insert({location, block_info.entry_point}).second);
++    ASSERT(reverse_block_entries.insert({block_info.entry_point, location}).second);
++    ASSERT(block_infos.insert({block_info.entry_point, block_info}).second);
++
++    Link(block_info);
++    RelinkForDescriptor(location, block_info.entry_point);
++
++    mem.invalidate(reinterpret_cast<u32*>(block_info.entry_point), block_info.size);
++}
++
+ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+     using namespace oaknut;
+     using namespace oaknut::util;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 169d763e..58a7c282 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -64,6 +64,8 @@ protected:
+ 
+     size_t GetRemainingSize();
+     EmittedBlockInfo Emit(IR::Block ir_block);
++    /// Makes emitted code the block of its location, linked with the others.
++    void Enter(IR::LocationDescriptor location, EmittedBlockInfo& block);
+     void Link(EmittedBlockInfo& block);
+     void LinkBlockLinks(const CodePtr entry_point, const CodePtr target_ptr, const std::vector<BlockRelocation>& block_relocations_list);
+     void RelinkForDescriptor(IR::LocationDescriptor target_descriptor, CodePtr target_ptr);
+diff --git a/src/dynarmic/backend/arm64/fastmem.h b/src/dynarmic/backend/arm64/fastmem.h
+index 8ed686ae..03cd4302 100644
+--- a/src/dynarmic/backend/arm64/fastmem.h
++++ b/src/dynarmic/backend/arm64/fastmem.h
+@@ -46,11 +46,18 @@ public:
+ 
+     void MarkDoNotFastmem(DoNotFastmemMarker marker) {
+         do_not_fastmem.insert(marker);
++        marked_locations.insert(std::get<0>(marker));
++    }
++
++    /// Whether an access of this block is marked.
++    bool IsMarked(IR::LocationDescriptor location) const {
++        return marked_locations.count(location) != 0;
+     }
+ 
+ private:
+     ExceptionHandler& exception_handler;
+     tsl::robin_set<DoNotFastmemMarker, DoNotFastmemMarkerHash> do_not_fastmem;
++    tsl::robin_set<IR::LocationDescriptor> marked_locations;
+ };
+ 
+ }  // namespace Dynarmic::Backend::Arm64
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 360df06e..6c720488 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -119,12 +119,19 @@ struct UserCallbacks : public TranslateCallbacks {
+     std::uint64_t GetTicksForCode(bool /*is_thumb*/, VAddr /*vaddr*/, std::uint32_t /*instruction*/) override { return 1; }
+ };
+ 
++class SharedBlocks;
++
+ struct UserConfig {
+     UserCallbacks* callbacks;
+ 
+     size_t processor_id = 0;
+     ExclusiveMonitor* global_monitor = nullptr;
+ 
++    /// Blocks that Jits take from one another, so that code which many threads run is translated twice at most. The Jits
++    /// that have the same one here must have the same configuration in all but callbacks, processor_id, coprocessors and
++    /// code_cache_size, and emit no code in the hooks of the callbacks. Only the arm64 backend makes use of it.
++    SharedBlocks* shared_blocks = nullptr;
++
+     /// Select the architecture version to use.
+     /// There are minor behavioural differences between versions.
+     ArchVersion arch_version = ArchVersion::v8;
+diff --git a/src/dynarmic/interface/A32/shared_blocks.h b/src/dynarmic/interface/A32/shared_blocks.h
+new file mode 100644
+index 00000000..38e0c95f
+--- /dev/null
++++ b/src/dynarmic/interface/A32/shared_blocks.h
+@@ -0,0 +1,71 @@
++/* This file is part of the dynarmic project.
++ * Copyright (c) 2025 MerryMage
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#pragma once
++
++#include <bitset>
++#include <cstddef>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <utility>
++
++namespace Dynarmic {
++namespace A32 {
++
++/// Translated blocks that Jits take from one another (UserConfig::shared_blocks). What is kept of a block never changes: a
++/// Jit that takes one copies it into its own code cache. Any thread may call any function at any time.
++class SharedBlocks {
++public:
++    /// What a back end keeps of a block.
++    struct Block {
++        virtual ~Block() = default;
++        /// The memory it takes, about.
++        std::size_t bytes = 0;
++    };
++
++    /// @param most_bytes When the blocks kept would take more than this, all are let go and it starts anew.
++    explicit SharedBlocks(std::size_t most_bytes)
++            : most_bytes(most_bytes) {}
++
++    /// The block kept for a location, or null.
++    /// @param[out] seen Whether this was asked for the location before, with few mistakes and all of them "yes". A block is
++    ///                  worth keeping the second time: most of a program's code runs on one thread only.
++    std::shared_ptr<const Block> Find(std::uint64_t location, bool& seen) {
++        std::lock_guard<std::mutex> guard(mutex);
++        auto place = asked[(location * 0x9E3779B97F4A7C15) >> 44];
++        seen = place;
++        place = true;
++        const auto iter = blocks.find(location);
++        return iter == blocks.end() ? nullptr : iter->second;
++    }
++
++    /// Keeps a block, in place of the one there is for its location.
++    void Keep(std::uint64_t location, std::shared_ptr<const Block> block) {
++        std::lock_guard<std::mutex> guard(mutex);
++        if (bytes + block->bytes > most_bytes) {
++            blocks.clear();
++            asked.reset();
++            bytes = 0;
++        }
++        bytes += block->bytes;
++        std::shared_ptr<const Block>& place = blocks[location];
++        if (place) {
++            bytes -= place->bytes;
++        }
++        place = std::move(block);
++    }
++
++private:
++    const std::size_t most_bytes;
++    std::mutex mutex;
++    std::size_t bytes = 0;
++    std::unordered_map<std::uint64_t, std::shared_ptr<const Block>> blocks;
++    std::bitset<1 << 20> asked;
++};
++
++}  // namespace A32
++}  // namespace Dynarmic

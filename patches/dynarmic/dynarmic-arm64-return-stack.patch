@@ -1,0 +1,48 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index a1287cc8..a2f7bd15 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -343,10 +343,20 @@ void A32AddressSpace::EmitPrelude() {
+         code.LDR(X0, l_this);
+         code.MOV(X1, Xstate);
++        code.MOV(X2, SP);
+         code.LDR(Xscratch0, l_addr);
+         code.BLR(Xscratch0);
+         code.BR(X0);
+
+-        const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
+-            return self.GetOrEmit(context.GetLocationDescriptor());
++        const auto fn = [](A32AddressSpace& self, A32JitState& context, StackLayout& stack) -> CodePtr {
++            const u64 clears = self.cache_clears;
++            const CodePtr entry_point = self.GetOrEmit(context.GetLocationDescriptor());
++            // The cache was full and starts over: the return stack buffer still points into the blocks that were there, and
++            // their places now hold others.
++            if (self.cache_clears != clears) {
++                for (RSBEntry& entry : stack.rsb) {
++                    entry.code_ptr = mcl::bit_cast<u64>(self.prelude_info.return_to_dispatcher);
++                }
++            }
++            return entry_point;
+         };
+
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 2c7ae777..5d554935 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -96,4 +96,5 @@ void AddressSpace::ClearCache() {
+     block_references.clear();
+     code.set_offset(prelude_info.end_of_prelude);
++    cache_clears++;
+ }
+
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 835566bd..d8f6facc 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -71,4 +71,6 @@ protected:
+
+     const size_t code_cache_size;
++    // How often the code was thrown away. Whatever holds addresses of emitted blocks has to let go of them when it changes.
++    u64 cache_clears = 0;
+     oaknut::CodeBlock mem;
+     oaknut::CodeGenerator code;

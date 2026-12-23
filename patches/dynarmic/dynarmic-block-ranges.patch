@@ -1,0 +1,141 @@
+diff --git a/src/dynarmic/backend/block_range_information.cpp b/src/dynarmic/backend/block_range_information.cpp
+index 47e512f5..51737739 100644
+--- a/src/dynarmic/backend/block_range_information.cpp
++++ b/src/dynarmic/backend/block_range_information.cpp
+@@ -5,7 +5,8 @@
+ 
+ #include "dynarmic/backend/block_range_information.h"
+ 
+-#include <boost/icl/interval_map.hpp>
++#include <algorithm>
++
+ #include <boost/icl/interval_set.hpp>
+ #include <mcl/stdint.hpp>
+ #include <tsl/robin_set.h>
+@@ -14,26 +15,59 @@ namespace Dynarmic::Backend {
+ 
+ template<typename ProgramCounterType>
+ void BlockRangeInformation<ProgramCounterType>::AddRange(boost::icl::discrete_interval<ProgramCounterType> range, IR::LocationDescriptor location) {
+-    block_ranges.add(std::make_pair(range, std::set<IR::LocationDescriptor>{location}));
++    if (boost::icl::is_empty(range)) {
++        return;
++    }
++    const ProgramCounterType first = boost::icl::first(range), last = boost::icl::last(range);
++    for (ProgramCounterType page = first >> page_bits; page <= last >> page_bits; ++page) {
++        std::vector<Block>& blocks = pages[page];
++        // There is one block of a location at a time, so this takes the place of what is left of one before it: the book is not told when
++        // the arm64 backend drops all blocks, and a block over two pages goes only out of the one that changed.
++        const auto before = std::find_if(blocks.begin(), blocks.end(), [&](const Block& block) { return block.location == location; });
++        if (before != blocks.end()) {
++            *before = {first, last, location};
++        } else {
++            blocks.push_back({first, last, location});
++        }
++    }
+ }
+ 
+ template<typename ProgramCounterType>
+ void BlockRangeInformation<ProgramCounterType>::ClearCache() {
+-    block_ranges.clear();
++    pages.clear();
++}
++
++template<typename ProgramCounterType>
++void BlockRangeInformation<ProgramCounterType>::TakeFrom(std::vector<Block>& page, ProgramCounterType first, ProgramCounterType last, tsl::robin_set<IR::LocationDescriptor>& erase_locations) {
++    for (size_t i = 0; i < page.size();) {
++        if (page[i].first > last || page[i].last < first) {
++            ++i;
++            continue;
++        }
++        erase_locations.insert(page[i].location);
++        page[i] = page.back();
++        page.pop_back();
++    }
+ }
+ 
+ template<typename ProgramCounterType>
+ tsl::robin_set<IR::LocationDescriptor> BlockRangeInformation<ProgramCounterType>::InvalidateRanges(const boost::icl::interval_set<ProgramCounterType>& ranges) {
+     tsl::robin_set<IR::LocationDescriptor> erase_locations;
+-    for (auto invalidate_interval : ranges) {
+-        auto pair = block_ranges.equal_range(invalidate_interval);
+-        for (auto it = pair.first; it != pair.second; ++it) {
+-            for (const auto& descriptor : it->second) {
+-                erase_locations.insert(descriptor);
++    for (const auto& range : ranges) {
++        const ProgramCounterType first = boost::icl::first(range), last = boost::icl::last(range);
++        // Whichever is fewer: the pages of the range, or those that have blocks.
++        if ((last >> page_bits) - (first >> page_bits) < pages.size()) {
++            for (ProgramCounterType page = first >> page_bits; page <= last >> page_bits; ++page) {
++                if (const auto it = pages.find(page); it != pages.end()) {
++                    TakeFrom(it.value(), first, last, erase_locations);
++                }
++            }
++        } else {
++            for (auto it = pages.begin(); it != pages.end(); ++it) {
++                TakeFrom(it.value(), first, last, erase_locations);
+             }
+         }
+     }
+-    // TODO: EFFICIENCY: Remove ranges that are to be erased.
+     return erase_locations;
+ }
+ 
+diff --git a/src/dynarmic/backend/block_range_information.h b/src/dynarmic/backend/block_range_information.h
+index 3402b155..59f72778 100644
+--- a/src/dynarmic/backend/block_range_information.h
++++ b/src/dynarmic/backend/block_range_information.h
+@@ -5,16 +5,19 @@
+ 
+ #pragma once
+ 
+-#include <set>
++#include <vector>
+ 
+-#include <boost/icl/interval_map.hpp>
+ #include <boost/icl/interval_set.hpp>
++#include <tsl/robin_map.h>
+ #include <tsl/robin_set.h>
+ 
+ #include "dynarmic/ir/location_descriptor.h"
+ 
+ namespace Dynarmic::Backend {
+ 
++// Which blocks were translated from which guest addresses, by page of 4 KB. Not a boost::icl::interval_map: that asks a std::map for the keys
++// equal to a range and takes all that overlap it for equal, where a std::map may end at the first it meets, its keys being unique. libc++'s
++// does, so that of all the blocks in a changed range one was found.
+ template<typename ProgramCounterType>
+ class BlockRangeInformation {
+ public:
+@@ -23,7 +26,19 @@ public:
+     tsl::robin_set<IR::LocationDescriptor> InvalidateRanges(const boost::icl::interval_set<ProgramCounterType>& ranges);
+ 
+ private:
+-    boost::icl::interval_map<ProgramCounterType, std::set<IR::LocationDescriptor>> block_ranges;
++    static constexpr int page_bits = 12;
++
++    // Its first and its last address.
++    struct Block {
++        ProgramCounterType first, last;
++        IR::LocationDescriptor location;
++    };
++
++    // Those that overlap first to last: out of the page and into erase_locations.
++    static void TakeFrom(std::vector<Block>& page, ProgramCounterType first, ProgramCounterType last, tsl::robin_set<IR::LocationDescriptor>& erase_locations);
++
++    // A block is in every page it touches, once.
++    tsl::robin_map<ProgramCounterType, std::vector<Block>> pages;
+ };
+ 
+ }  // namespace Dynarmic::Backend
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
+index 3706b30a..88793842 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.h
++++ b/src/dynarmic/backend/x64/a32_emit_x64.h
+@@ -6,6 +6,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <map>
+ #include <optional>
+ #include <set>
+ #include <tuple>

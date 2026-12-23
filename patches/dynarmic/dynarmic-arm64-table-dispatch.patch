@@ -1,0 +1,214 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 8c3f57f8..992f824b 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -328,6 +328,48 @@ void A32AddressSpace::EmitPrelude() {
+         code.BR(X19);
+     }
+ 
++    // Goes on at the block for the PC in the state if the table has it. The registers hold no values between blocks.
++    if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
++        fast_dispatch_table.resize(size_t(1) << fast_dispatch_table_bits);  // and stays there: its address is below
++
++        oaknut::Label l_table, l_miss;
++
++        prelude_info.fast_dispatch = code.xptr<void*>();
++
++        // A loop can be made of these branches alone, so each looks whether to leave. The dispatcher, which a miss runs into,
++        // looks again and says where to.
++        code.LDR(Wscratch0, Xhalt);
++        code.CBNZ(Wscratch0, l_miss);
++        if (conf.enable_cycle_counting) {
++            code.CMP(Xticks, 0);
++            code.B(LE, l_miss);
++        }
++
++        // The location descriptor, in two loads: the PC was stored by the branch that comes here, and a load that takes one half
++        // from a store under way and the other from the cache waits until the store is done.
++        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++        code.LDR(W0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        code.LDR(W1, Xstate, offsetof(A32JitState, upper_location_descriptor));
++        code.LDR(X2, l_table);
++        // Its place, as in FastDispatchEntryOf.
++        code.EOR(W3, W0, W0, LSR, fast_dispatch_table_fold);
++        code.ORR(X0, X0, X1, LSL, 32);
++        code.UBFX(X3, X3, 1, fast_dispatch_table_bits);
++        static_assert(sizeof(FastDispatchEntry) == 1 << 4);
++        code.ADD(X2, X2, X3, LSL, 4);
++        static_assert(offsetof(FastDispatchEntry, location_descriptor) == 0 && offsetof(FastDispatchEntry, code_ptr) == 8);
++        code.LDP(Xscratch0, Xscratch1, X2);
++        code.CMP(X0, Xscratch0);
++        code.B(NE, l_miss);
++        code.BR(Xscratch1);
++
++        code.align(8);
++        code.l(l_table);
++        code.dx(mcl::bit_cast<u64>(fast_dispatch_table.data()));
++
++        code.l(l_miss);
++    }
++
+     prelude_info.return_to_dispatcher = code.xptr<void*>();
+     {
+         oaknut::Label l_this, l_addr;
+@@ -349,7 +391,12 @@ void A32AddressSpace::EmitPrelude() {
+ 
+         const auto fn = [](A32AddressSpace& self, A32JitState& context, StackLayout& stack) -> CodePtr {
+             const u64 clears = self.cache_clears;
+-            const CodePtr entry_point = self.GetOrEmit(context.GetLocationDescriptor());
++            const IR::LocationDescriptor location = context.GetLocationDescriptor();
++            const CodePtr entry_point = self.GetOrEmit(location);
++            // The next branch to this block finds it in the table.
++            if (!self.fast_dispatch_table.empty()) {
++                self.FastDispatchEntryOf(location) = {location.Value(), entry_point};
++            }
+             // The cache was full and starts over: the return stack buffer still points into the blocks that were there, and
+             // their places now hold others.
+             if (self.cache_clears != clears) {
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 5d554935..0b7c95c8 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <algorithm>
+ #include <cstdio>
+ 
+ #include <mcl/bit_cast.hpp>
+@@ -83,6 +84,12 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+         // and the currently executing block may have references to itself which need to be unlinked.
+         RelinkForDescriptor(descriptor, nullptr);
+ 
++        if (!fast_dispatch_table.empty()) {
++            if (FastDispatchEntry& entry = FastDispatchEntryOf(descriptor); entry.location_descriptor == descriptor.Value()) {
++                entry = {};
++            }
++        }
++
+         block_entries.erase(iter);
+     }
+ 
+@@ -94,6 +101,7 @@ void AddressSpace::ClearCache() {
+     reverse_block_entries.clear();
+     block_infos.clear();
+     block_references.clear();
++    std::fill(fast_dispatch_table.begin(), fast_dispatch_table.end(), FastDispatchEntry{});
+     code.set_offset(prelude_info.end_of_prelude);
+     cache_clears++;
+ }
+@@ -144,6 +152,9 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+         case LinkTarget::ReturnToDispatcher:
+             c.B(prelude_info.return_to_dispatcher);
+             break;
++        case LinkTarget::FastDispatch:
++            c.B(prelude_info.fast_dispatch);
++            break;
+         case LinkTarget::ReturnFromRunCode:
+             c.B(prelude_info.return_from_run_code);
+             break;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index d8f6facc..81ab63e6 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -7,6 +7,7 @@
+ 
+ #include <map>
+ #include <optional>
++#include <vector>
+ 
+ #include <mcl/stdint.hpp>
+ #include <oaknut/code_block.hpp>
+@@ -72,6 +73,25 @@ protected:
+     const size_t code_cache_size;
+     // How often the code was thrown away. Whatever holds addresses of emitted blocks has to let go of them when it changes.
+     u64 cache_clears = 0;
++
++    // Where a branch through a register or memory, and a return that the return stack buffer does not know, find the block they
++    // go to without leaving emitted code. Each location has one place in the table, which holds the last one looked up there;
++    // a location is in it only while it is in block_entries. Empty when the optimization is off.
++    struct FastDispatchEntry {
++        u64 location_descriptor = ~u64(0);  // no block has this one
++        CodePtr code_ptr = nullptr;
++    };
++    static constexpr size_t fast_dispatch_table_bits = 12;
++    // The bits above those that pick the place are folded onto them: the functions of two libraries may lie alike in their pages.
++    static constexpr size_t fast_dispatch_table_fold = 12;
++    std::vector<FastDispatchEntry> fast_dispatch_table;
++
++    // The place of a location. The emitted code in the prelude works out the same one. Bit 0 of a PC is always zero.
++    FastDispatchEntry& FastDispatchEntryOf(IR::LocationDescriptor descriptor) {
++        const u32 pc = static_cast<u32>(descriptor.Value());
++        return fast_dispatch_table[((pc ^ (pc >> fast_dispatch_table_fold)) >> 1) % fast_dispatch_table.size()];
++    }
++
+     oaknut::CodeBlock mem;
+     oaknut::CodeGenerator code;
+ 
+@@ -92,6 +112,7 @@ protected:
+         RunCodeFuncType run_code;
+         RunCodeFuncType step_code;
+         void* return_to_dispatcher;
++        void* fast_dispatch;
+         void* return_from_run_code;
+ 
+         void* read_memory_8;
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index 58ccb0e4..eca3c32c 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -42,6 +42,7 @@ using CodePtr = std::byte*;
+ 
+ enum class LinkTarget {
+     ReturnToDispatcher,
++    FastDispatch,
+     ReturnFromRunCode,
+     ReadMemory8,
+     ReadMemory16,
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 909d8ee4..d9a8419d 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -102,7 +102,12 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Li
+     EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+ }
+ 
+-void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::PopRSBHint, IR::LocationDescriptor, bool is_single_step) {
++void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool is_single_step) {
++    const bool through_table = ctx.conf.HasOptimization(OptimizationFlag::FastDispatch) && !is_single_step;
++    EmitRelocation(code, ctx, through_table ? LinkTarget::FastDispatch : LinkTarget::ReturnToDispatcher);
++}
++
++void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::PopRSBHint, IR::LocationDescriptor initial_location, bool is_single_step) {
+     if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
+         oaknut::Label fail;
+ 
+@@ -114,8 +119,10 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Po
+ 
+         code.LDP(Xscratch0, Xscratch1, X2, offsetof(StackLayout, rsb));
+ 
+-        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
+-        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        // Two loads, since the PC was stored a moment ago: one load of both would wait until that store is done.
++        code.LDR(W0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        code.LDR(W1, Xstate, offsetof(A32JitState, upper_location_descriptor));
++        code.ORR(X0, X0, X1, LSL, 32);
+ 
+         code.CMP(X0, Xscratch0);
+         code.B(NE, fail);
+@@ -124,13 +131,7 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Po
+         code.l(fail);
+     }
+ 
+-    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+-}
+-
+-void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::FastDispatchHint, IR::LocationDescriptor, bool) {
+-    EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+-
+-    // TODO: Implement FastDispatchHint optimization
++    EmitA32Terminal(code, ctx, IR::Term::FastDispatchHint{}, initial_location, is_single_step);
+ }
+ 
+ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::If terminal, IR::LocationDescriptor initial_location, bool is_single_step) {

@@ -1,0 +1,887 @@
+diff --git a/src/dynarmic/CMakeLists.txt b/src/dynarmic/CMakeLists.txt
+index b234cd26..79cc7393 100644
+--- a/src/dynarmic/CMakeLists.txt
++++ b/src/dynarmic/CMakeLists.txt
+@@ -126,4 +126,5 @@ if ("A32" IN_LIST DYNARMIC_FRONTENDS)
+         frontend/A32/translate/conditional_state.cpp
+         frontend/A32/translate/conditional_state.h
++        frontend/A32/translate/restartable_instruction.h
+         frontend/A32/translate/impl/a32_branch.cpp
+         frontend/A32/translate/impl/a32_crc32.cpp
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 8c3f57f8..a2f7bd15 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -187,16 +187,16 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+-    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
++    IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.check_halt_on_memory_access});
+
+     Optimization::PolyfillPass(ir_block, {});
+     Optimization::NamingPass(ir_block);
+     if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+-        Optimization::A32GetSetElimination(ir_block, {.convert_nzc_to_nz = true});
+-        Optimization::DeadCodeElimination(ir_block);
++        Optimization::A32GetSetElimination(ir_block, {.convert_nzc_to_nz = true, .memory_access_may_abort = conf.check_halt_on_memory_access, .memory_abort_is_out_of_line = conf.page_table != nullptr});
++        Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+     }
+     if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
+         Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
+         Optimization::ConstantPropagation(ir_block);
+-        Optimization::DeadCodeElimination(ir_block);
++        Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+     }
+     Optimization::IdentityRemovalPass(ir_block);
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 909dde73..56d18d6b 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -164,4 +164,59 @@ void EmitA32ConditionFailedTerminal(oaknut::CodeGenerator& code, EmitContext& ct
+ }
+
++// The registers that the instructions behind `memory_access` say it sets if it aborts.
++static void EmitSetsOnMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* memory_access) {
++    constexpr size_t spill_offset = offsetof(StackLayout, spill);
++
++    for (auto it = std::next(IR::Block::iterator{memory_access}); it != ctx.block.end() && it->IsSetOnMemoryAbort(); ++it) {
++        const bool is_core = it->GetOpcode() == IR::Opcode::A32SetRegisterOnMemoryAbort;
++        size_t reg_offset;
++        size_t size;
++        if (is_core) {
++            reg_offset = offsetof(A32JitState, regs) + sizeof(u32) * static_cast<size_t>(it->GetArg(0).GetA32RegRef());
++            size = 4;
++        } else {
++            const A32::ExtReg reg = it->GetArg(0).GetA32ExtRegRef();
++            size = A32::IsQuadExtReg(reg) ? 16 : A32::IsDoubleExtReg(reg) ? 8
++                                                                          : 4;
++            reg_offset = offsetof(A32JitState, ext_regs) + size * A32::RegNumber(reg);
++        }
++
++        // The scratch registers hold no values.
++        const auto store = [&](auto wreg, auto xreg) {
++            size == 4 ? code.STR(wreg, Xstate, reg_offset) : code.STR(xreg, Xstate, reg_offset);
++        };
++        const auto location = ctx.location_on_memory_abort.find(&*it);
++        if (location == ctx.location_on_memory_abort.end()) {
++            code.MOV(Xscratch0, it->GetArg(1).GetImmediateAsU64());
++            store(Wscratch0, Xscratch0);
++            continue;
++        }
++        const int index = location->second.index;
++        switch (location->second.kind) {
++        case HostLoc::Kind::Gpr:
++            store(oaknut::WReg{index}, oaknut::XReg{index});
++            break;
++        case HostLoc::Kind::Fpr:
++            if (size == 16) {
++                code.STR(oaknut::QReg{index}, Xstate, reg_offset);
++            } else {
++                store(oaknut::SReg{index}, oaknut::DReg{index});
++            }
++            break;
++        case HostLoc::Kind::Spill:
++            if (size == 16) {
++                code.LDP(Xscratch0, Xscratch1, SP, spill_offset + index * sizeof(StackLayout::spill[0]));
++                code.STP(Xscratch0, Xscratch1, Xstate, reg_offset);
++            } else {
++                code.LDR(Xscratch0, SP, spill_offset + index * sizeof(StackLayout::spill[0]));
++                store(Wscratch0, Xscratch0);
++            }
++            break;
++        case HostLoc::Kind::Flags:
++            ASSERT_FALSE("The value of a register is not in the flags");
++        }
++    }
++}
++
+ void EmitA32CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, oaknut::Label& end) {
+     if (!ctx.conf.check_halt_on_memory_access) {
+@@ -171,7 +226,10 @@ void EmitA32CheckMemoryAbort(oaknut::CodeGenerator& code, EmitContext& ctx, IR::
+     const A32::LocationDescriptor current_location{IR::LocationDescriptor{inst->GetArg(0).GetU64()}};
+
+-    code.LDAR(Xscratch0, Xhalt);
+-    code.TST(Xscratch0, static_cast<u32>(HaltReason::MemoryAbort));
++    // The halt reason is 32 bits wide: a load of 64 would take in what lies next to it, and fault where it is not aligned
++    // to 8 bytes.
++    code.LDAR(Wscratch0, Xhalt);
++    code.TST(Wscratch0, static_cast<u32>(HaltReason::MemoryAbort));
+     code.B(EQ, end);
++    EmitSetsOnMemoryAbort(code, ctx, inst);
+     EmitSetUpperLocationDescriptor(code, ctx, current_location, ctx.block.Location());
+     code.MOV(Wscratch0, current_location.PC());
+@@ -319,4 +377,32 @@ void EmitIR<IR::Opcode::A32SetVector>(oaknut::CodeGenerator& code, EmitContext&
+ }
+
++// These emit nothing where they stand: EmitA32CheckMemoryAbort does it for the memory access before them.
++static void EmitSetOnMemoryAbort(EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (!args[1].IsImmediate()) {
++        ctx.location_on_memory_abort.emplace(inst, args[1].CurrentLocation());
++    }
++}
++
++template<>
++void EmitIR<IR::Opcode::A32SetRegisterOnMemoryAbort>(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
++template<>
++void EmitIR<IR::Opcode::A32SetExtendedRegister32OnMemoryAbort>(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
++template<>
++void EmitIR<IR::Opcode::A32SetExtendedRegister64OnMemoryAbort>(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
++template<>
++void EmitIR<IR::Opcode::A32SetVectorOnMemoryAbort>(oaknut::CodeGenerator&, EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
+ template<>
+ void EmitIR<IR::Opcode::A32GetCpsr>(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index 339e2c59..c17a3e6c 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -18,4 +18,5 @@
+ #include "dynarmic/backend/arm64/fpsr_manager.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
++#include "dynarmic/interface/halt_reason.h"
+ #include "dynarmic/ir/acc_type.h"
+ #include "dynarmic/ir/basic_block.h"
+@@ -129,4 +130,28 @@ LinkTarget ExclusiveWriteMemoryLinkTarget(size_t bitsize) {
+ }
+
++// Behind a call to a callback made where the access stands, not behind the block. All of the check but the test is put behind
++// the block, as for the other accesses, so that it is emitted when every register it may have to write is known.
++// Trashes NZCV, which PrepareForCall has spilled
++void EmitCheckMemoryAbortAfterCall(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if (!ctx.conf.check_halt_on_memory_access) {
++        return;
++    }
++
++    SharedLabel abort = GenSharedLabel(), end = GenSharedLabel();
++
++    // It is this thread that halts for an abort, in the callback: no ordering is needed to see it.
++    code.LDR(Wscratch0, Xhalt);
++    code.TST(Wscratch0, static_cast<u32>(HaltReason::MemoryAbort));
++    code.B(NE, *abort);
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, abort, end] {
++        code.l(*abort);
++        ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
++        code.B(*end);
++    });
++
++    code.l(*end);
++}
++
+ template<size_t bitsize>
+ void CallbackOnlyEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
+@@ -146,4 +171,5 @@ void CallbackOnlyEmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, I
+         ctx.reg_alloc.DefineAsRegister(inst, X0);
+     }
++    EmitCheckMemoryAbortAfterCall(code, ctx, inst);
+ }
+
+@@ -167,4 +193,5 @@ void CallbackOnlyEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContex
+         ctx.reg_alloc.DefineAsRegister(inst, X0);
+     }
++    EmitCheckMemoryAbortAfterCall(code, ctx, inst);
+ }
+
+@@ -182,4 +209,5 @@ void CallbackOnlyEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx,
+         code.DMB(oaknut::BarrierOp::ISH);
+     }
++    EmitCheckMemoryAbortAfterCall(code, ctx, inst);
+ }
+
+@@ -205,4 +233,5 @@ void CallbackOnlyEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitConte
+     code.l(end);
+     ctx.reg_alloc.DefineAsRegister(inst, X0);
++    EmitCheckMemoryAbortAfterCall(code, ctx, inst);
+ }
+
+diff --git a/src/dynarmic/backend/arm64/emit_context.h b/src/dynarmic/backend/arm64/emit_context.h
+index 6bfc6f3c..34bf4080 100644
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -7,4 +7,5 @@
+
+ #include <functional>
++#include <map>
+ #include <memory>
+ #include <vector>
+@@ -43,4 +44,8 @@ struct EmitContext {
+     std::vector<std::function<void()>> deferred_emits;
+
++    /// Where the values of the A32Set...OnMemoryAbort instructions are: that is also where they are in the code behind the
++    /// block, for which they are.
++    std::map<const IR::Inst*, HostLoc> location_on_memory_abort = {};
++
+     FP::FPCR FPCR(bool fpcr_controlled = true) const {
+         const FP::FPCR fpcr = conf.descriptor_to_fpcr(block.Location());
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.cpp b/src/dynarmic/backend/arm64/reg_alloc.cpp
+index 90befadf..fb47d618 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.cpp
++++ b/src/dynarmic/backend/arm64/reg_alloc.cpp
+@@ -86,4 +86,8 @@ HostLoc::Kind Argument::CurrentLocationKind() const {
+ }
+
++HostLoc Argument::CurrentLocation() const {
++    return *reg_alloc.ValueLocation(value.GetInst());
++}
++
+ bool HostLocInfo::Contains(const IR::Inst* value) const {
+     return std::find(values.begin(), values.end(), value) != values.end();
+diff --git a/src/dynarmic/backend/arm64/reg_alloc.h b/src/dynarmic/backend/arm64/reg_alloc.h
+index 96801d45..e5ef5953 100644
+--- a/src/dynarmic/backend/arm64/reg_alloc.h
++++ b/src/dynarmic/backend/arm64/reg_alloc.h
+@@ -63,4 +63,5 @@ public:
+     // Only valid if not immediate
+     HostLoc::Kind CurrentLocationKind() const;
++    HostLoc CurrentLocation() const;
+     bool IsInGpr() const { return !IsImmediate() && CurrentLocationKind() == HostLoc::Kind::Gpr; }
+     bool IsInFpr() const { return !IsImmediate() && CurrentLocationKind() == HostLoc::Kind::Fpr; }
+diff --git a/src/dynarmic/backend/riscv64/emit_riscv64_a32.cpp b/src/dynarmic/backend/riscv64/emit_riscv64_a32.cpp
+index 95a11bec..6ab19984 100644
+--- a/src/dynarmic/backend/riscv64/emit_riscv64_a32.cpp
++++ b/src/dynarmic/backend/riscv64/emit_riscv64_a32.cpp
+@@ -265,4 +265,24 @@ void EmitIR<IR::Opcode::A32SetVector>(biscuit::Assembler&, EmitContext&, IR::Ins
+ }
+
++template<>
++void EmitIR<IR::Opcode::A32SetRegisterOnMemoryAbort>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
++template<>
++void EmitIR<IR::Opcode::A32SetExtendedRegister32OnMemoryAbort>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
++template<>
++void EmitIR<IR::Opcode::A32SetExtendedRegister64OnMemoryAbort>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
++template<>
++void EmitIR<IR::Opcode::A32SetVectorOnMemoryAbort>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
++    UNIMPLEMENTED();
++}
++
+ template<>
+ void EmitIR<IR::Opcode::A32GetCpsr>(biscuit::Assembler&, EmitContext&, IR::Inst*) {
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.cpp b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+index fc8e8bae..cc188974 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+@@ -378,4 +378,70 @@ void A32EmitX64::EmitA32SetVector(A32EmitContext& ctx, IR::Inst* inst) {
+ }
+
++// These emit nothing where they stand: EmitCheckMemoryAbort does it for the memory access before them.
++static void EmitSetOnMemoryAbort(A32EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    if (!args[1].IsImmediate()) {
++        ctx.location_on_memory_abort.emplace(inst, args[1].CurrentLocation());
++    }
++}
++
++void A32EmitX64::EmitA32SetRegisterOnMemoryAbort(A32EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
++void A32EmitX64::EmitA32SetExtendedRegister32OnMemoryAbort(A32EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
++void A32EmitX64::EmitA32SetExtendedRegister64OnMemoryAbort(A32EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
++void A32EmitX64::EmitA32SetVectorOnMemoryAbort(A32EmitContext& ctx, IR::Inst* inst) {
++    EmitSetOnMemoryAbort(ctx, inst);
++}
++
++void A32EmitX64::EmitSetsOnMemoryAbort(A32EmitContext& ctx, IR::Inst* memory_access) {
++    const auto emit = [&](IR::Inst* inst, bool in_registers) {
++        const IR::Value value = inst->GetArg(1);
++        const auto location = ctx.location_on_memory_abort.find(inst);
++        const bool is_immediate = location == ctx.location_on_memory_abort.end();
++        if (in_registers != (!is_immediate && !HostLocIsSpill(location->second))) {
++            return;
++        }
++
++        const bool is_core = inst->GetOpcode() == IR::Opcode::A32SetRegisterOnMemoryAbort;
++        const Xbyak::Address reg = is_core ? MJitStateReg(inst->GetArg(0).GetA32RegRef()) : MJitStateExtReg(inst->GetArg(0).GetA32ExtRegRef());
++        const bool is_128 = !is_core && A32::IsQuadExtReg(inst->GetArg(0).GetA32ExtRegRef());
++        const bool is_64 = !is_core && A32::IsDoubleExtReg(inst->GetArg(0).GetA32ExtRegRef());
++
++        if (in_registers && HostLocIsGPR(location->second)) {
++            const Xbyak::Reg64 from = HostLocToReg64(location->second);
++            is_64 ? code.mov(reg, from) : code.mov(reg, from.cvt32());
++        } else if (in_registers || is_128) {
++            const Xbyak::Xmm from = in_registers ? HostLocToXmm(location->second) : xmm0;
++            if (!in_registers) {
++                code.movaps(from, ctx.reg_alloc.SpillToOpArg(location->second));
++            }
++            is_128 ? code.movaps(reg, from) : is_64 ? code.movsd(reg, from)
++                                                    : code.movss(reg, from);
++        } else {
++            if (is_immediate) {
++                code.mov(rax, value.GetImmediateAsU64());
++            } else {
++                code.mov(rax, qword[ctx.reg_alloc.SpillToOpArg(location->second).getRegExp()]);
++            }
++            is_64 ? code.mov(reg, rax) : code.mov(reg, eax);
++        }
++    };
++
++    // Those that have to pass through a register come last, when the others no longer need theirs.
++    for (const bool in_registers : {true, false}) {
++        for (auto it = std::next(IR::Block::iterator{memory_access}); it != ctx.block.end() && it->IsSetOnMemoryAbort(); ++it) {
++            emit(&*it, in_registers);
++        }
++    }
++}
++
+ void A32EmitX64::EmitA32GetCpsr(A32EmitContext& ctx, IR::Inst* inst) {
+     const Xbyak::Reg32 result = ctx.reg_alloc.ScratchGpr().cvt32();
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
+index 88793842..d00617e8 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.h
++++ b/src/dynarmic/backend/x64/a32_emit_x64.h
+@@ -39,4 +39,8 @@ struct A32EmitContext final : public EmitContext {
+
+     const A32::UserConfig& conf;
++
++    /// Where the values of the A32Set...OnMemoryAbort instructions are: that is also where they are in the code behind the
++    /// block, for which they are.
++    std::map<const IR::Inst*, HostLoc> location_on_memory_abort;
+ };
+
+@@ -113,4 +117,5 @@ protected:
+     // Memory access helpers
+     void EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak::Label* end = nullptr);
++    void EmitSetsOnMemoryAbort(A32EmitContext& ctx, IR::Inst* memory_access);
+     template<std::size_t bitsize, auto callback>
+     void EmitMemoryRead(A32EmitContext& ctx, IR::Inst* inst);
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
+index f2919485..a85249b5 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
+@@ -251,4 +251,5 @@ void A32EmitX64::EmitCheckMemoryAbort(A32EmitContext& ctx, IR::Inst* inst, Xbyak
+         code.jz(skip, code.T_NEAR);
+     }
++    EmitSetsOnMemoryAbort(ctx, inst);
+     EmitSetUpperLocationDescriptor(current_location, ctx.Location());
+     code.mov(dword[r15 + offsetof(A32JitState, Reg) + sizeof(u32) * 15], current_location.PC());
+diff --git a/src/dynarmic/backend/x64/a32_interface.cpp b/src/dynarmic/backend/x64/a32_interface.cpp
+index d690aada..13178c2e 100644
+--- a/src/dynarmic/backend/x64/a32_interface.cpp
++++ b/src/dynarmic/backend/x64/a32_interface.cpp
+@@ -214,15 +214,15 @@ private:
+         block_of_code.EnsureMemoryCommitted(MINIMUM_REMAINING_CODESIZE);
+
+-        IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions});
++        IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, conf.callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.check_halt_on_memory_access});
+         Optimization::PolyfillPass(ir_block, polyfill_options);
+         Optimization::NamingPass(ir_block);
+-        if (conf.HasOptimization(OptimizationFlag::GetSetElimination) && !conf.check_halt_on_memory_access) {
+-            Optimization::A32GetSetElimination(ir_block, {.convert_nz_to_nzc = true});
+-            Optimization::DeadCodeElimination(ir_block);
++        if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
++            Optimization::A32GetSetElimination(ir_block, {.convert_nz_to_nzc = true, .memory_access_may_abort = conf.check_halt_on_memory_access, .memory_abort_is_out_of_line = conf.page_table != nullptr});
++            Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+         }
+         if (conf.HasOptimization(OptimizationFlag::ConstProp)) {
+             Optimization::A32ConstantMemoryReads(ir_block, conf.callbacks);
+             Optimization::ConstantPropagation(ir_block);
+-            Optimization::DeadCodeElimination(ir_block);
++            Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+         }
+         Optimization::IdentityRemovalPass(ir_block);
+diff --git a/src/dynarmic/backend/x64/reg_alloc.cpp b/src/dynarmic/backend/x64/reg_alloc.cpp
+index 61a3a6cd..bd516fd2 100644
+--- a/src/dynarmic/backend/x64/reg_alloc.cpp
++++ b/src/dynarmic/backend/x64/reg_alloc.cpp
+@@ -254,4 +254,8 @@ bool Argument::IsInMemory() const {
+ }
+
++HostLoc Argument::CurrentLocation() const {
++    return *reg_alloc.ValueLocation(value.GetInst());
++}
++
+ RegAlloc::RegAlloc(BlockOfCode& code, std::vector<HostLoc> gpr_order, std::vector<HostLoc> xmm_order)
+         : gpr_order(gpr_order)
+diff --git a/src/dynarmic/backend/x64/reg_alloc.h b/src/dynarmic/backend/x64/reg_alloc.h
+index 19debf5f..1457b569 100644
+--- a/src/dynarmic/backend/x64/reg_alloc.h
++++ b/src/dynarmic/backend/x64/reg_alloc.h
+@@ -93,4 +93,6 @@ public:
+     /// Is this value currently in memory?
+     bool IsInMemory() const;
++    /// Where is this value currently?
++    HostLoc CurrentLocation() const;
+
+ private:
+@@ -150,4 +152,6 @@ public:
+     void EmitVerboseDebuggingOutput();
+
++    Xbyak::Address SpillToOpArg(HostLoc loc);
++
+ private:
+     friend struct Argument;
+@@ -182,6 +186,4 @@ private:
+     void EmitMove(size_t bit_width, HostLoc to, HostLoc from);
+     void EmitExchange(HostLoc a, HostLoc b);
+-
+-    Xbyak::Address SpillToOpArg(HostLoc loc);
+ };
+
+diff --git a/src/dynarmic/frontend/A32/translate/a32_translate.h b/src/dynarmic/frontend/A32/translate/a32_translate.h
+index 0f2c3a12..09cbd3e7 100644
+--- a/src/dynarmic/frontend/A32/translate/a32_translate.h
++++ b/src/dynarmic/frontend/A32/translate/a32_translate.h
+@@ -30,4 +30,8 @@ struct TranslationOptions {
+     /// If this is true, we emit an ExceptionRaised instruction.
+     bool hook_hint_instructions = true;
++
++    /// A memory access may end the block there (check_halt_on_memory_access). An instruction then changes a register it
++    /// also reads, as the base address it writes back is, only after its last access, and can be run again.
++    bool memory_access_may_abort = false;
+ };
+
+diff --git a/src/dynarmic/frontend/A32/translate/restartable_instruction.h b/src/dynarmic/frontend/A32/translate/restartable_instruction.h
+new file mode 100644
+index 00000000..f292fcd6
+--- /dev/null
++++ b/src/dynarmic/frontend/A32/translate/restartable_instruction.h
+@@ -0,0 +1,91 @@
++/* This file is part of the dynarmic project.
++ * Copyright (c) 2016 MerryMage
++ * SPDX-License-Identifier: 0BSD
++ */
++
++#pragma once
++
++#include <iterator>
++
++#include "dynarmic/frontend/A32/a32_types.h"
++#include "dynarmic/frontend/A32/translate/a32_translate.h"
++#include "dynarmic/ir/basic_block.h"
++#include "dynarmic/ir/microinstruction.h"
++#include "dynarmic/ir/opcodes.h"
++
++namespace Dynarmic::A32 {
++
++/// Lives while one guest instruction is translated. When a memory access may abort, the instruction has to leave the
++/// registers it reads as they were until its last access is done: what it wrote to one of them sooner (the translation
++/// writes a base address back first) is moved to there. Other registers it loads may have changed, and are loaded again.
++/// Its reads are marked for A32GetSetElimination, which keeps what they need.
++class RestartableInstruction {
++public:
++    RestartableInstruction(IR::Block& block, const TranslationOptions& options)
++            : block(block), enabled(options.memory_access_may_abort), had_instructions(!block.empty()) {
++        if (had_instructions) {
++            last_before = std::prev(block.end());
++        }
++    }
++
++    ~RestartableInstruction() {
++        if (!enabled) {
++            return;
++        }
++
++        const auto begin = had_instructions ? std::next(last_before) : block.begin();
++        auto last_access = block.end();
++        size_t accesses = 0;
++        for (auto it = begin; it != block.end(); ++it) {
++            if (it->IsMemoryReadOrWrite()) {
++                last_access = it;
++                ++accesses;
++            }
++        }
++        if (last_access == block.end()) {
++            return;
++        }
++
++        for (auto it = begin; it != last_access; ++it) {
++            if (it->ReadsFromCoreRegister()) {
++                it->SetReadByMemoryAccess();
++            }
++        }
++
++        // In their order, each behind the one moved before it.
++        auto to = last_access;
++        for (auto it = begin; it != last_access;) {
++            const auto set = it++;
++            if (set->GetOpcode() == IR::Opcode::A32SetRegister && Reads(begin, set, set->GetArg(0).GetA32RegRef())
++                && !Reads(set, last_access, set->GetArg(0).GetA32RegRef())) {
++                IR::Inst* const inst = block.Instructions().remove(set);
++                to = block.Instructions().insert_after(to, inst);
++            }
++        }
++
++        // What a register held before the instruction sets it: a program that goes on behind the instruction finds that there.
++        // Not for the loads of many registers, where it would cost more than they do themselves.
++        for (auto it = std::next(last_access); accesses <= 2 && it != block.end(); ++it) {
++            if (it->WritesToCoreRegister()) {
++                it->SetReadByMemoryAccess();
++            }
++        }
++    }
++
++private:
++    static bool Reads(IR::Block::iterator from, IR::Block::iterator to, Reg reg) {
++        for (auto it = from; it != to; ++it) {
++            if (it->GetOpcode() == IR::Opcode::A32GetRegister && it->GetArg(0).GetA32RegRef() == reg) {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    IR::Block& block;
++    const bool enabled;
++    const bool had_instructions;
++    IR::Block::iterator last_before;
++};
++
++}  // namespace Dynarmic::A32
+diff --git a/src/dynarmic/frontend/A32/translate/translate_arm.cpp b/src/dynarmic/frontend/A32/translate/translate_arm.cpp
+index 24b5797d..e7f78c10 100644
+--- a/src/dynarmic/frontend/A32/translate/translate_arm.cpp
++++ b/src/dynarmic/frontend/A32/translate/translate_arm.cpp
+@@ -14,4 +14,5 @@
+ #include "dynarmic/frontend/A32/translate/conditional_state.h"
+ #include "dynarmic/frontend/A32/translate/impl/a32_translate_impl.h"
++#include "dynarmic/frontend/A32/translate/restartable_instruction.h"
+ #include "dynarmic/frontend/A32/translate/translate_callbacks.h"
+ #include "dynarmic/interface/A32/config.h"
+@@ -41,4 +42,5 @@ IR::Block TranslateArm(LocationDescriptor descriptor, TranslateCallbacks* tcb, c
+             tcb->PreCodeTranslationHook(false, arm_pc, visitor.ir);
+             ticks_for_instruction = tcb->GetTicksForCode(false, arm_pc, *arm_instruction);
++            const RestartableInstruction restartable{block, options};
+
+             if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(*arm_instruction)) {
+diff --git a/src/dynarmic/frontend/A32/translate/translate_thumb.cpp b/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
+index d61d8ccb..884d8adf 100644
+--- a/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
++++ b/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
+@@ -19,4 +19,5 @@
+ #include "dynarmic/frontend/A32/translate/conditional_state.h"
+ #include "dynarmic/frontend/A32/translate/impl/a32_translate_impl.h"
++#include "dynarmic/frontend/A32/translate/restartable_instruction.h"
+ #include "dynarmic/frontend/A32/translate/translate_callbacks.h"
+ #include "dynarmic/frontend/imm.h"
+@@ -124,4 +125,5 @@ IR::Block TranslateThumb(LocationDescriptor descriptor, TranslateCallbacks* tcb,
+             tcb->PreCodeTranslationHook(true, arm_pc, visitor.ir);
+             ticks_for_instruction = tcb->GetTicksForCode(true, arm_pc, thumb_instruction);
++            const RestartableInstruction restartable{block, options};
+
+             if (IsUnconditionalInstruction(is_thumb_16, thumb_instruction) || visitor.ThumbConditionPassed()) {
+diff --git a/src/dynarmic/ir/microinstruction.cpp b/src/dynarmic/ir/microinstruction.cpp
+index 50af036d..0100dd73 100644
+--- a/src/dynarmic/ir/microinstruction.cpp
++++ b/src/dynarmic/ir/microinstruction.cpp
+@@ -240,4 +240,17 @@ bool Inst::WritesToCoreRegister() const {
+ }
+
++bool Inst::IsSetOnMemoryAbort() const {
++    switch (op) {
++    case Opcode::A32SetRegisterOnMemoryAbort:
++    case Opcode::A32SetExtendedRegister32OnMemoryAbort:
++    case Opcode::A32SetExtendedRegister64OnMemoryAbort:
++    case Opcode::A32SetVectorOnMemoryAbort:
++        return true;
++
++    default:
++        return false;
++    }
++}
++
+ bool Inst::ReadsFromFPCR() const {
+     switch (op) {
+@@ -551,4 +564,5 @@ bool Inst::MayHaveSideEffects() const {
+         || CausesCPUException()
+         || WritesToCoreRegister()
++        || IsSetOnMemoryAbort()
+         || WritesToSystemRegister()
+         || WritesToCPSR()
+diff --git a/src/dynarmic/ir/microinstruction.h b/src/dynarmic/ir/microinstruction.h
+index 26b6b899..48ea4fd9 100644
+--- a/src/dynarmic/ir/microinstruction.h
++++ b/src/dynarmic/ir/microinstruction.h
+@@ -71,4 +71,6 @@ public:
+     /// Determines whether or not this instruction writes to a core register.
+     bool WritesToCoreRegister() const;
++    /// Determines whether or not this instruction says what the memory access before it writes to a register if it aborts.
++    bool IsSetOnMemoryAbort() const;
+
+     /// Determines whether or not this instruction reads from the FPCR.
+@@ -145,4 +147,9 @@ public:
+     // This is used for debugging and fastmem instruction identification.
+     void SetName(unsigned value) { name = value; }
++
++    /// A read of a guest register by a guest instruction that accesses memory: run again after an abort, it reads the
++    /// register anew.
++    void SetReadByMemoryAccess() { read_by_memory_access = true; }
++    bool IsReadByMemoryAccess() const { return read_by_memory_access; }
+     unsigned GetName() const { return name; }
+
+@@ -154,4 +161,5 @@ private:
+     unsigned use_count = 0;
+     unsigned name = 0;
++    bool read_by_memory_access = false;
+     std::array<Value, max_arg_count> args;
+
+diff --git a/src/dynarmic/ir/opcodes.inc b/src/dynarmic/ir/opcodes.inc
+index dd060e0a..5427c3be 100644
+--- a/src/dynarmic/ir/opcodes.inc
++++ b/src/dynarmic/ir/opcodes.inc
+@@ -18,4 +18,8 @@ A32OPC(SetExtendedRegister32,                               Void,           A32E
+ A32OPC(SetExtendedRegister64,                               Void,           A32ExtReg,      U64                                             )
+ A32OPC(SetVector,                                           Void,           A32ExtReg,      U128                                            )
++A32OPC(SetRegisterOnMemoryAbort,                            Void,           A32Reg,         U32                                             )
++A32OPC(SetExtendedRegister32OnMemoryAbort,                  Void,           A32ExtReg,      U32                                             )
++A32OPC(SetExtendedRegister64OnMemoryAbort,                  Void,           A32ExtReg,      U64                                             )
++A32OPC(SetVectorOnMemoryAbort,                              Void,           A32ExtReg,      U128                                            )
+ A32OPC(GetCpsr,                                             U32,                                                                            )
+ A32OPC(SetCpsr,                                             Void,           U32                                                             )
+diff --git a/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp b/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
+index 4b743bff..be56c6eb 100644
+--- a/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
++++ b/src/dynarmic/ir/opt/a32_get_set_elimination_pass.cpp
+@@ -7,4 +7,5 @@
+ #include <array>
+ #include <functional>
++#include <vector>
+
+ #include <mcl/assert.hpp>
+@@ -22,5 +23,5 @@ namespace Dynarmic::Optimization {
+ namespace {
+
+-void FlagsPass(IR::Block& block) {
++void FlagsPass(IR::Block& block, bool memory_access_may_abort) {
+     using Iterator = std::reverse_iterator<IR::Block::iterator>;
+
+@@ -174,4 +175,17 @@ void FlagsPass(IR::Block& block) {
+                 c_flag = {};
+                 ge = {};
++            } else if (memory_access_may_abort && inst->IsMemoryReadOrWrite()) {
++                // If it aborts and is run again, the instructions from here on read the flags anew: the ones they ask for
++                // have to be in their place. Flags that are set again before anything reads them do not matter, and most
++                // are: nearly every Thumb instruction sets them.
++                if (c_flag.has_value_request) {
++                    nzcvq.set_not_required = false;
++                    nzcv.set_not_required = false;
++                    nz.set_not_required = false;
++                    c_flag.set_not_required = false;
++                }
++                if (ge.has_value_request) {
++                    ge.set_not_required = false;
++                }
+             }
+             break;
+@@ -181,14 +195,85 @@ void FlagsPass(IR::Block& block) {
+ }
+
+-void RegisterPass(IR::Block& block) {
++IR::Opcode OnMemoryAbort(IR::Opcode set) {
++    switch (set) {
++    case IR::Opcode::A32SetRegister:
++        return IR::Opcode::A32SetRegisterOnMemoryAbort;
++    case IR::Opcode::A32SetExtendedRegister32:
++        return IR::Opcode::A32SetExtendedRegister32OnMemoryAbort;
++    case IR::Opcode::A32SetExtendedRegister64:
++        return IR::Opcode::A32SetExtendedRegister64OnMemoryAbort;
++    case IR::Opcode::A32SetVector:
++        return IR::Opcode::A32SetVectorOnMemoryAbort;
++    default:
++        UNREACHABLE();
++    }
++}
++
++void RegisterPass(IR::Block& block, const A32GetSetEliminationOptions& opt) {
+     using Iterator = IR::Block::iterator;
+
++    const bool memory_access_may_abort = opt.memory_access_may_abort;
++
++    // With memory accesses that may abort: those seen so far, and which of them need a register to be as it was set before
++    // them. They are the ones whose own instruction, or one after it, reads the register, as they do so anew after an abort.
++    std::vector<Iterator> accesses;
++    struct SetNeeds {
++        size_t begin = 0;              // the first access after the set
++        size_t end = 0;                // behind the last one that needs it
++        std::optional<size_t> reader;  // the first access of an instruction that reads the register for its accesses
++    };
++    const auto new_set = [&accesses] {
++        return SetNeeds{.begin = accesses.size(), .end = accesses.size(), .reader = std::nullopt};
++    };
++    const auto note_read = [&accesses](SetNeeds& needs, Iterator get_inst) {
++        needs.end = accesses.size();
++        if (get_inst->IsReadByMemoryAccess()) {
++            needs.reader = accesses.size();
++        }
++    };
++
++    // Takes away a set that another follows. The accesses that need it get to write it themselves, if they abort.
++    const auto remove_set = [&block, &opt, &accesses](Iterator set_inst, SetNeeds needs, Iterator next_set) {
++        const auto instruction_of = [&](size_t access) { return accesses[access]->GetArg(0).GetU64(); };
++        for (size_t i = needs.reader.value_or(accesses.size()); i < accesses.size() && instruction_of(i) == instruction_of(*needs.reader); ++i) {
++            needs.end = std::max(needs.end, i + 1);
++        }
++        // The accesses of the instruction that sets the register again need it as well, for a handler that goes on after it.
++        size_t last = accesses.size();
++        if (next_set->IsReadByMemoryAccess()) {
++            while (last > needs.end && instruction_of(last - 1) == instruction_of(accesses.size() - 1)) {
++                --last;
++            }
++        }
++
++        // Each is some more code, and a set only a store.
++        constexpr size_t max_accesses = 4;
++        if (needs.end - needs.begin + accesses.size() - last > max_accesses) {
++            return;
++        }
++        std::vector<Iterator> needing(accesses.begin() + needs.begin, accesses.begin() + needs.end);
++        needing.insert(needing.end(), accesses.begin() + last, accesses.end());
++        for (const Iterator access : needing) {
++            if (!opt.memory_abort_is_out_of_line || access->IsExclusiveMemoryRead() || access->IsExclusiveMemoryWrite()) {
++                return;
++            }
++        }
++        for (const Iterator access : needing) {
++            block.PrependNewInst(std::next(access), OnMemoryAbort(set_inst->GetOpcode()), {set_inst->GetArg(0), set_inst->GetArg(1)});
++        }
++        set_inst->Invalidate();
++    };
++
+     struct RegInfo {
+         IR::Value register_value;
+         std::optional<Iterator> last_set_instruction;
++        SetNeeds needs = {};
+     };
+     std::array<RegInfo, 15> reg_info;
+
+-    const auto do_get = [](RegInfo& info, Iterator get_inst) {
++    const auto do_get = [memory_access_may_abort, &note_read](RegInfo& info, Iterator get_inst) {
++        if (memory_access_may_abort) {
++            note_read(info.needs, get_inst);
++        }
+         if (info.register_value.IsEmpty()) {
+             info.register_value = IR::Value(&*get_inst);
+@@ -198,11 +283,12 @@ void RegisterPass(IR::Block& block) {
+     };
+
+-    const auto do_set = [](RegInfo& info, IR::Value value, Iterator set_inst) {
++    const auto do_set = [&remove_set, &new_set](RegInfo& info, IR::Value value, Iterator set_inst) {
+         if (info.last_set_instruction) {
+-            (*info.last_set_instruction)->Invalidate();
++            remove_set(*info.last_set_instruction, info.needs, set_inst);
+         }
+         info = {
+             .register_value = value,
+             .last_set_instruction = set_inst,
++            .needs = new_set(),
+         };
+     };
+@@ -219,8 +305,9 @@ void RegisterPass(IR::Block& block) {
+         IR::Value register_value;
+         std::optional<Iterator> last_set_instruction;
++        SetNeeds needs = {};
+     };
+     std::array<ExtRegInfo, 64> ext_reg_info;
+
+-    const auto do_ext_get = [](ExtValueType type, std::initializer_list<std::reference_wrapper<ExtRegInfo>> infos, Iterator get_inst) {
++    const auto do_ext_get = [memory_access_may_abort, &note_read](ExtValueType type, std::initializer_list<std::reference_wrapper<ExtRegInfo>> infos, Iterator get_inst) {
+         if (!std::all_of(infos.begin(), infos.end(), [type](const auto& info) { return info.get().value_type == type; })) {
+             for (auto& info : infos) {
+@@ -233,11 +320,16 @@ void RegisterPass(IR::Block& block) {
+             return;
+         }
++        if (memory_access_may_abort) {
++            for (auto& info : infos) {
++                note_read(info.get().needs, get_inst);
++            }
++        }
+         get_inst->ReplaceUsesWith(std::data(infos)[0].get().register_value);
+     };
+
+-    const auto do_ext_set = [](ExtValueType type, std::initializer_list<std::reference_wrapper<ExtRegInfo>> infos, IR::Value value, Iterator set_inst) {
++    const auto do_ext_set = [&remove_set, &new_set](ExtValueType type, std::initializer_list<std::reference_wrapper<ExtRegInfo>> infos, IR::Value value, Iterator set_inst) {
+         if (std::all_of(infos.begin(), infos.end(), [type](const auto& info) { return info.get().value_type == type; })) {
+             if (std::data(infos)[0].get().last_set_instruction) {
+-                (*std::data(infos)[0].get().last_set_instruction)->Invalidate();
++                remove_set(*std::data(infos)[0].get().last_set_instruction, std::data(infos)[0].get().needs, set_inst);
+             }
+         }
+@@ -247,4 +339,5 @@ void RegisterPass(IR::Block& block) {
+                 .register_value = value,
+                 .last_set_instruction = set_inst,
++                .needs = new_set(),
+             };
+         }
+@@ -361,4 +454,6 @@ void RegisterPass(IR::Block& block) {
+                 reg_info = {};
+                 ext_reg_info = {};
++            } else if (memory_access_may_abort && inst->IsMemoryReadOrWrite()) {
++                accesses.push_back(inst);
+             }
+             break;
+@@ -370,7 +465,7 @@ void RegisterPass(IR::Block& block) {
+ }  // namespace
+
+-void A32GetSetElimination(IR::Block& block, A32GetSetEliminationOptions) {
+-    FlagsPass(block);
+-    RegisterPass(block);
++void A32GetSetElimination(IR::Block& block, A32GetSetEliminationOptions opt) {
++    FlagsPass(block, opt.memory_access_may_abort);
++    RegisterPass(block, opt);
+ }
+
+diff --git a/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp b/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
+index 0d0de180..fbe52203 100644
+--- a/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
++++ b/src/dynarmic/ir/opt/dead_code_elimination_pass.cpp
+@@ -11,9 +11,9 @@
+ namespace Dynarmic::Optimization {
+
+-void DeadCodeElimination(IR::Block& block) {
++void DeadCodeElimination(IR::Block& block, bool keep_memory_reads) {
+     // We iterate over the instructions in reverse order.
+     // This is because removing an instruction reduces the number of uses for earlier instructions.
+     for (auto& inst : mcl::iterator::reverse(block)) {
+-        if (!inst.HasUses() && !inst.MayHaveSideEffects()) {
++        if (!inst.HasUses() && !inst.MayHaveSideEffects() && !(keep_memory_reads && inst.IsMemoryRead())) {
+             inst.Invalidate();
+         }
+diff --git a/src/dynarmic/ir/opt/passes.h b/src/dynarmic/ir/opt/passes.h
+index 703145b5..b38eeeac 100644
+--- a/src/dynarmic/ir/opt/passes.h
++++ b/src/dynarmic/ir/opt/passes.h
+@@ -31,4 +31,10 @@ struct A32GetSetEliminationOptions {
+     bool convert_nzc_to_nz = false;
+     bool convert_nz_to_nzc = false;
++    /// A memory access may end the block there (check_halt_on_memory_access): what the instructions from there on read
++    /// is in its place then.
++    bool memory_access_may_abort = false;
++    /// Accesses other than exclusive ones check for an abort out of line, behind the block (there is a page table): they
++    /// can write registers back there, where it costs nothing unless they abort.
++    bool memory_abort_is_out_of_line = false;
+ };
+
+@@ -40,5 +46,6 @@ void A64GetSetElimination(IR::Block& block);
+ void A64MergeInterpretBlocksPass(IR::Block& block, A64::UserCallbacks* cb);
+ void ConstantPropagation(IR::Block& block);
+-void DeadCodeElimination(IR::Block& block);
++/// keep_memory_reads: a read whose result nothing uses may still abort.
++void DeadCodeElimination(IR::Block& block, bool keep_memory_reads = false);
+ void IdentityRemovalPass(IR::Block& block);
+ void VerificationPass(const IR::Block& block);

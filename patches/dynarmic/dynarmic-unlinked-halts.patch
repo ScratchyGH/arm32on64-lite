@@ -1,0 +1,48 @@
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 765d476c..fcd1619d 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -111,6 +111,9 @@ void EmitA32Terminal(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Term::Po
+     if (ctx.conf.HasOptimization(OptimizationFlag::ReturnStackBuffer) && !is_single_step) {
+         oaknut::Label fail;
+ 
++        // Code can go round by returns alone: one that goes to itself, once the whole buffer holds its address.
++        EmitCheckHalt(code, fail);
++
+         code.LDR(Wscratch2, SP, offsetof(StackLayout, rsb_ptr));
+         code.AND(Wscratch2, Wscratch2, RSBIndexMask);
+         code.ADD(X2, SP, Xscratch2);
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.cpp b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+index cc188974..bcf05714 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64.cpp
+@@ -212,6 +212,13 @@ void A32EmitX64::ClearFastDispatchTable() {
+ }
+ 
+ void A32EmitX64::GenTerminalHandlers() {
++    // A loop can be made of these branches alone (an interpreter that jumps from each operation to the next through a table),
++    // and then nothing else in it sees a halt. The PC is in the state already, so leaving here is leaving at the target.
++    const auto check_halt = [this] {
++        code.cmp(dword[r15 + offsetof(A32JitState, halt_reason)], 0);
++        code.jne(code.GetForceReturnFromRunCodeAddress());
++    };
++
+     // PC ends up in ebp, location_descriptor ends up in rbx
+     const auto calculate_location_descriptor = [this] {
+         // This calculation has to match up with IREmitter::PushRSB
+@@ -226,6 +233,7 @@ void A32EmitX64::GenTerminalHandlers() {
+ 
+     code.align();
+     terminal_handler_pop_rsb_hint = code.getCurr<const void*>();
++    check_halt();
+     calculate_location_descriptor();
+     code.mov(eax, dword[r15 + offsetof(A32JitState, rsb_ptr)]);
+     code.sub(eax, 1);
+@@ -244,6 +252,7 @@ void A32EmitX64::GenTerminalHandlers() {
+     if (conf.HasOptimization(OptimizationFlag::FastDispatch)) {
+         code.align();
+         terminal_handler_fast_dispatch_hint = code.getCurr<const void*>();
++        check_halt();
+         calculate_location_descriptor();
+         code.L(rsb_cache_miss);
+         code.mov(r12, reinterpret_cast<u64>(fast_dispatch_table.data()));

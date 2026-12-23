@@ -1,0 +1,971 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 3b5bf05c..0c47da2f 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -71,17 +71,14 @@ static void* EmitWrappedReadCallTrampoline(oaknut::CodeGenerator& code, T* this_
+     return target;
+ }
+ 
+-// Unsafe_IgnoreGlobalMonitor: exclusive accesses without the process-wide monitor lock, as
+-// QEMU's user-mode emulation does them. The exclusive read remembers its address and value on
+-// the calling host thread; the exclusive write is a compare-and-swap against that value (the
+-// UserCallbacks' MemoryWriteExclusive). The JIT state's exclusive_state flag still says whether
+-// a reservation is open. Every exclusive access otherwise takes one spin lock shared by all
+-// threads, and a thread preempted while holding it stalls every other thread's atomics.
+-struct LocalReservation {
+-    A32::VAddr vaddr = 0;
+-    u64 value = 0;
+-};
+-static thread_local LocalReservation local_reservation;
++// Unsafe_IgnoreGlobalMonitor: exclusive accesses without the process-wide monitor lock. The
++// exclusive read remembers its address, the value and the count of exclusive writes there
++// (ExclusiveMonitor::WriteCount) in the JIT state, where the inline accesses keep them too
++// (emit_arm64_memory.cpp); the exclusive write is a compare-and-swap against that value (the
++// UserCallbacks' MemoryWriteExclusive), done when no other exclusive write counted itself since.
++// The JIT state's exclusive_state flag still says whether a reservation is open. Every exclusive
++// access otherwise takes one spin lock shared by all threads, and a thread preempted while
++// holding it stalls every other thread's atomics.
+ 
+ template<auto callback, typename T>
+ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const A32::UserConfig& conf) {
+@@ -89,10 +86,22 @@ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const
+ 
+     oaknut::Label l_addr, l_this;
+ 
+-    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr) -> T {
++    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr, A32JitState& state) -> T {
+         if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
++            // The count before the value, with the mark that has every write count itself. An odd count, of a write in the
++            // middle, becomes one that is over.
++            auto& count = conf.global_monitor->WriteCount(vaddr);
++            u64 before = count.load(std::memory_order_acquire);
++            while (!(before & ExclusiveMonitor::WRITE_COUNT_MARK)) {
++                if (count.compare_exchange_weak(before, before | ExclusiveMonitor::WRITE_COUNT_MARK, std::memory_order_acquire)) {
++                    before |= ExclusiveMonitor::WRITE_COUNT_MARK;
++                }
++            }
++            // The mark before the value, for whoever writes the value later.
++            std::atomic_thread_fence(std::memory_order_seq_cst);
++            before &= ~u64(1);
+             const T value = (conf.callbacks->*callback)(vaddr);
+-            local_reservation = LocalReservation{vaddr, static_cast<u64>(value)};
++            state.exclusive_reservation = ExclusiveReservation{before, mcl::bit_cast<u64>(&count), static_cast<u64>(value), vaddr};
+             return value;
+         }
+         return conf.global_monitor->ReadAndMark<T>(conf.processor_id, vaddr, [&]() -> T {
+@@ -102,6 +111,7 @@ static void* EmitExclusiveReadCallTrampoline(oaknut::CodeGenerator& code, const
+ 
+     void* target = code.xptr<void*>();
+     code.LDR(X0, l_this);
++    code.MOV(X2, Xstate);
+     code.LDR(Xscratch0, l_addr);
+     code.BR(Xscratch0);
+ 
+@@ -143,19 +153,65 @@ static void* EmitWrappedWriteCallTrampoline(oaknut::CodeGenerator& code, T* this
+     return target;
+ }
+ 
++// The swap of an inline exclusive write that faulted, with the caller's registers kept: the address in Xscratch0 and the value
++// in Xscratch1, and what it is compared with in the JIT state. Wscratch0 is the status then, 0 when it was written.
++template<auto mfp, typename T>
++static void* EmitWrappedExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, T* this_) {
++    using namespace oaknut::util;
++
++    const auto info = Devirtualize<mfp>(this_);
++
++    oaknut::Label l_addr, l_this;
++
++    constexpr u64 save_regs = ABI_CALLER_SAVE & ~ToRegList(Xscratch0);
++
++    void* target = code.xptr<void*>();
++    ABI_PushRegisters(code, save_regs, 0);
++    code.LDR(X0, l_this);
++    code.MOV(X1, Xscratch0);
++    code.MOV(X2, Xscratch1);
++    code.LDR(X3, Xstate, offsetof(A32JitState, exclusive_reservation) + offsetof(ExclusiveReservation, value));
++    code.LDR(Xscratch0, l_addr);
++    code.BLR(Xscratch0);
++    // A bool's other bits are anything.
++    code.TST(W0, 0xff);
++    code.CSET(Wscratch0, EQ);
++    ABI_PopRegisters(code, save_regs, 0);
++    code.RET();
++
++    code.align(8);
++    code.l(l_this);
++    code.dx(info.this_ptr);
++    code.l(l_addr);
++    code.dx(info.fn_ptr);
++
++    return target;
++}
++
+ template<auto callback, typename T>
+ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const A32::UserConfig& conf) {
+     using namespace oaknut::util;
+ 
+     oaknut::Label l_addr, l_this;
+ 
+-    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr, T value) -> u32 {
++    auto fn = [](const A32::UserConfig& conf, A32::VAddr vaddr, T value, A32JitState& state) -> u32 {
+         if (conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor)) {
+             // The JIT only calls this with a reservation open (exclusive_state set).
+-            if (local_reservation.vaddr != vaddr) {
++            const ExclusiveReservation& reservation = state.exclusive_reservation;
++            if (reservation.address != vaddr) {
++                return 1;
++            }
++            // Acquire: the value is written behind the last exclusive write that counted itself.
++            auto& count = conf.global_monitor->WriteCount(vaddr);
++            u64 expected = reservation.count;
++            if (!count.compare_exchange_strong(expected, expected + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                 return 1;
+             }
+-            return (conf.callbacks->*callback)(vaddr, value, static_cast<T>(local_reservation.value)) ? 0 : 1;
++            const bool written = (conf.callbacks->*callback)(vaddr, value, static_cast<T>(reservation.value));
++            // Even again, also behind a fault: other threads could not write here any more. Release: whoever reads this
++            // count reads the value as it is now.
++            count.store(reservation.count + ExclusiveMonitor::WRITE_COUNT_STEP, std::memory_order_release);
++            return written ? 0 : 1;
+         }
+         return conf.global_monitor->DoExclusiveOperation<T>(conf.processor_id, vaddr,
+                                                             [&](T expected) -> bool {
+@@ -167,6 +223,7 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+ 
+     void* target = code.xptr<void*>();
+     code.LDR(X0, l_this);
++    code.MOV(X3, Xstate);
+     code.LDR(Xscratch0, l_addr);
+     code.BR(Xscratch0);
+ 
+@@ -234,6 +291,10 @@ void A32AddressSpace::EmitPrelude() {
+     prelude_info.wrapped_write_memory_16 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite16>(code, conf.callbacks);
+     prelude_info.wrapped_write_memory_32 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite32>(code, conf.callbacks);
+     prelude_info.wrapped_write_memory_64 = EmitWrappedWriteCallTrampoline<&A32::UserCallbacks::MemoryWrite64>(code, conf.callbacks);
++    prelude_info.wrapped_exclusive_write_memory_8 = EmitWrappedExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8>(code, conf.callbacks);
++    prelude_info.wrapped_exclusive_write_memory_16 = EmitWrappedExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16>(code, conf.callbacks);
++    prelude_info.wrapped_exclusive_write_memory_32 = EmitWrappedExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32>(code, conf.callbacks);
++    prelude_info.wrapped_exclusive_write_memory_64 = EmitWrappedExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive64>(code, conf.callbacks);
+     prelude_info.exclusive_write_memory_8 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive8, u8>(code, conf);
+     prelude_info.exclusive_write_memory_16 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive16, u16>(code, conf);
+     prelude_info.exclusive_write_memory_32 = EmitExclusiveWriteCallTrampoline<&A32::UserCallbacks::MemoryWriteExclusive32, u32>(code, conf);
+@@ -488,6 +549,8 @@ EmitConfig A32AddressSpace::GetEmitConfig() {
+         .state_nzcv_offset = offsetof(A32JitState, cpsr_nzcv),
+         .state_fpsr_offset = offsetof(A32JitState, fpsr),
+         .state_exclusive_state_offset = offsetof(A32JitState, exclusive_state),
++        .state_exclusive_reservation_offset = conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) ? std::optional<size_t>{offsetof(A32JitState, exclusive_reservation)} : std::nullopt,
++        .exclusive_write_counts = conf.global_monitor ? conf.global_monitor->WriteCounts() : nullptr,
+ 
+         .coprocessors = conf.coprocessors,
+ 
+diff --git a/src/dynarmic/backend/arm64/a32_jitstate.h b/src/dynarmic/backend/arm64/a32_jitstate.h
+index 978bf84a..6e85b308 100644
+--- a/src/dynarmic/backend/arm64/a32_jitstate.h
++++ b/src/dynarmic/backend/arm64/a32_jitstate.h
+@@ -14,6 +14,15 @@
+ 
+ namespace Dynarmic::Backend::Arm64 {
+ 
++// With Unsafe_IgnoreGlobalMonitor, what the last exclusive load leaves for the store: the count of exclusive stores there
++// (ExclusiveMonitor::WriteCount) as it was before the value was read, where that count is, the value and the address.
++struct ExclusiveReservation {
++    u64 count = 0;
++    u64 count_pointer = 0;
++    u64 value = 0;
++    u32 address = 0;
++};
++
+ struct A32JitState {
+     u32 cpsr_nzcv = 0;
+     u32 cpsr_q = 0;
+@@ -30,6 +39,7 @@ struct A32JitState {
+     alignas(16) std::array<u32, 64> ext_regs{};
+ 
+     u32 exclusive_state = 0;
++    ExclusiveReservation exclusive_reservation{};
+ 
+     u32 Cpsr() const;
+     void SetCpsr(u32 cpsr);
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 0b7c95c8..da0ddcd4 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -233,6 +233,18 @@ void AddressSpace::Link(EmittedBlockInfo& block_info) {
+         case LinkTarget::WrappedWriteMemory128:
+             c.BL(prelude_info.wrapped_write_memory_128);
+             break;
++        case LinkTarget::WrappedExclusiveWriteMemory8:
++            c.BL(prelude_info.wrapped_exclusive_write_memory_8);
++            break;
++        case LinkTarget::WrappedExclusiveWriteMemory16:
++            c.BL(prelude_info.wrapped_exclusive_write_memory_16);
++            break;
++        case LinkTarget::WrappedExclusiveWriteMemory32:
++            c.BL(prelude_info.wrapped_exclusive_write_memory_32);
++            break;
++        case LinkTarget::WrappedExclusiveWriteMemory64:
++            c.BL(prelude_info.wrapped_exclusive_write_memory_64);
++            break;
+         case LinkTarget::ExclusiveWriteMemory8:
+             c.BL(prelude_info.exclusive_write_memory_8);
+             break;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 81ab63e6..169d763e 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -140,6 +140,10 @@ protected:
+         void* wrapped_write_memory_32;
+         void* wrapped_write_memory_64;
+         void* wrapped_write_memory_128;
++        void* wrapped_exclusive_write_memory_8;
++        void* wrapped_exclusive_write_memory_16;
++        void* wrapped_exclusive_write_memory_32;
++        void* wrapped_exclusive_write_memory_64;
+         void* exclusive_write_memory_8;
+         void* exclusive_write_memory_16;
+         void* exclusive_write_memory_32;
+diff --git a/src/dynarmic/backend/arm64/emit_arm64.h b/src/dynarmic/backend/arm64/emit_arm64.h
+index eca3c32c..e975ef1a 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64.h
++++ b/src/dynarmic/backend/arm64/emit_arm64.h
+@@ -69,6 +69,10 @@ enum class LinkTarget {
+     WrappedWriteMemory32,
+     WrappedWriteMemory64,
+     WrappedWriteMemory128,
++    WrappedExclusiveWriteMemory8,
++    WrappedExclusiveWriteMemory16,
++    WrappedExclusiveWriteMemory32,
++    WrappedExclusiveWriteMemory64,
+     ExclusiveWriteMemory8,
+     ExclusiveWriteMemory16,
+     ExclusiveWriteMemory32,
+@@ -156,6 +160,10 @@ struct EmitConfig {
+     size_t state_nzcv_offset;
+     size_t state_fpsr_offset;
+     size_t state_exclusive_state_offset;
++    // Where the ExclusiveReservation is and the counts it speaks of, when exclusive accesses go without the global monitor's
++    // lock: then they are inline where fastmem is.
++    std::optional<size_t> state_exclusive_reservation_offset{};
++    const void* exclusive_write_counts = nullptr;
+ 
+     // A32 specific
+     std::array<std::shared_ptr<A32::Coprocessor>, 16> coprocessors{};
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+index c17a3e6c..bdbcf875 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_memory.cpp
+@@ -11,12 +11,14 @@
+ #include <mcl/bit_cast.hpp>
+ #include <oaknut/oaknut.hpp>
+ 
++#include "dynarmic/backend/arm64/a32_jitstate.h"
+ #include "dynarmic/backend/arm64/abi.h"
+ #include "dynarmic/backend/arm64/emit_arm64.h"
+ #include "dynarmic/backend/arm64/emit_context.h"
+ #include "dynarmic/backend/arm64/fastmem.h"
+ #include "dynarmic/backend/arm64/fpsr_manager.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
++#include "dynarmic/interface/exclusive_monitor.h"
+ #include "dynarmic/interface/halt_reason.h"
+ #include "dynarmic/ir/acc_type.h"
+ #include "dynarmic/ir/basic_block.h"
+@@ -97,6 +99,20 @@ LinkTarget WrappedWriteMemoryLinkTarget(size_t bitsize) {
+     UNREACHABLE();
+ }
+ 
++LinkTarget WrappedExclusiveWriteMemoryLinkTarget(size_t bitsize) {
++    switch (bitsize) {
++    case 8:
++        return LinkTarget::WrappedExclusiveWriteMemory8;
++    case 16:
++        return LinkTarget::WrappedExclusiveWriteMemory16;
++    case 32:
++        return LinkTarget::WrappedExclusiveWriteMemory32;
++    case 64:
++        return LinkTarget::WrappedExclusiveWriteMemory64;
++    }
++    UNREACHABLE();
++}
++
+ LinkTarget ExclusiveReadMemoryLinkTarget(size_t bitsize) {
+     switch (bitsize) {
+     case 8:
+@@ -654,6 +670,326 @@ void FastmemEmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::I
+     code.l(*end);
+ }
+ 
++// Exclusive accesses without the global monitor's lock, inline: ExclusiveMonitor::WriteCount says how they work.
++
++// The exclusive store to the address of this exclusive load, if nothing but work on registers is between the two.
++template<size_t bitsize>
++const IR::Inst* SimpleExclusiveWrite(EmitContext& ctx, IR::Inst* load) {
++    constexpr IR::Opcode store = bitsize == 8 ? IR::Opcode::A32ExclusiveWriteMemory8 : bitsize == 16 ? IR::Opcode::A32ExclusiveWriteMemory16
++                                                                                   : bitsize == 32   ? IR::Opcode::A32ExclusiveWriteMemory32
++                                                                                                     : IR::Opcode::A32ExclusiveWriteMemory64;
++    for (auto iter = std::next(IR::Block::iterator{load}); iter != ctx.block.end(); ++iter) {
++        if (iter->GetOpcode() == store) {
++            // The address is the same when it is the same value, not only of the same register.
++            const IR::Value from = load->GetArg(1), to = iter->GetArg(1);
++            const bool same = from.IsImmediate() ? to.IsImmediate() && from.GetU32() == to.GetU32() : !to.IsImmediate() && from.GetInst() == to.GetInst();
++            // Both inline, or the one that is not would look for what the other left out.
++            return same && ShouldFastmem(ctx, &*iter) ? &*iter : nullptr;
++        }
++        if (iter->IsMemoryReadOrWrite() || iter->AltersExclusiveState() || iter->IsBarrier() || iter->CausesCPUException() || iter->IsCoprocessorInstruction()
++            || iter->GetOpcode() == IR::Opcode::CallHostFunction) {
++            return nullptr;
++        }
++    }
++    return nullptr;
++}
++
++// Xcount = where the count of the address is.
++void EmitWriteCountAddress(oaknut::CodeGenerator& code, EmitContext& ctx, oaknut::XReg Xcount, oaknut::WReg Waddr, oaknut::XReg Xscratch) {
++    code.EOR(Xcount.toW(), Waddr, Waddr, LSR, ExclusiveMonitor::WRITE_COUNT_FOLD);
++    code.AND(Xcount.toW(), Xcount.toW(), ExclusiveMonitor::WRITE_COUNT_MASK);
++    code.MOV(Xscratch, mcl::bit_cast<u64>(ctx.conf.exclusive_write_counts));
++    code.ADD(Xcount, Xscratch, Xcount);
++}
++
++template<size_t bitsize>
++void FastmemEmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
++    const size_t reservation = *ctx.conf.state_exclusive_reservation_offset;
++
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++    auto Rvalue = ctx.reg_alloc.WriteReg<std::max<std::size_t>(bitsize, 32)>(inst);
++    const bool ordered = IsOrdered(args[2].GetImmediateAccType());
++    ctx.fpsr.Spill();
++    ctx.reg_alloc.SpillFlags();
++    RegAlloc::Realize(Xaddr, Rvalue);
++
++    SharedLabel fallback = GenSharedLabel(), end = GenSharedLabel();
++
++    ctx.simple_exclusive_write = SimpleExclusiveWrite<bitsize>(ctx, inst);
++    if (!ctx.simple_exclusive_write) {
++        SharedLabel mark = GenSharedLabel(), marked = GenSharedLabel();
++
++        code.MOV(Wscratch0, 1);
++        code.STR(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
++        code.STR(Xaddr->toW(), Xstate, reservation + offsetof(ExclusiveReservation, address));
++        EmitWriteCountAddress(code, ctx, Xscratch0, Xaddr->toW(), Xscratch1);
++        // The count before the value: LDAR keeps the loads behind it there.
++        code.LDAR(Xscratch1, Xscratch0);
++        code.TST(Wscratch1, ExclusiveMonitor::WRITE_COUNT_MARK);
++        code.B(EQ, *mark);
++        code.l(*marked);
++        // An odd count, of a store in the middle, becomes one that is over.
++        code.AND(Xscratch1, Xscratch1, ~u64(1));
++        code.STP(Xscratch1, Xscratch0, Xstate, reservation + offsetof(ExclusiveReservation, count));
++
++        ctx.deferred_emits.emplace_back([&code, mark, marked] {
++            oaknut::Label again;
++            code.l(*mark);
++            code.l(again);
++            code.LDXR(Xscratch1, Xscratch0);
++            code.ORR(Xscratch1, Xscratch1, ExclusiveMonitor::WRITE_COUNT_MARK);
++            code.STXR(Wscratch2, Xscratch1, Xscratch0);
++            code.CBNZ(Wscratch2, again);
++            // The mark before the value, for whoever writes the value later.
++            code.DMB(oaknut::BarrierOp::ISH);
++            code.B(*marked);
++        });
++    }
++
++    const auto [Xbase, Xoffset] = FastmemEmitVAddrLookup<bitsize>(code, ctx, Xaddr, fallback);
++    const auto fastmem_location = EmitMemoryLdr<bitsize>(code, Rvalue->index(), Xbase, Xoffset, ordered, ShouldExt32(ctx));
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, inst, marker, Xaddr = *Xaddr, Rvalue = *Rvalue, ordered, fallback, end, fastmem_location] {
++        ctx.ebi.fastmem_patch_info.emplace_back(
++            fastmem_location - ctx.ebi.entry_point,
++            FastmemPatchInfo{
++                .marker = marker,
++                .fc = FakeCall{
++                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++                },
++                .recompile = ctx.conf.recompile_on_fastmem_failure,
++            });
++
++        code.l(*fallback);
++        code.MOV(Xscratch0, Xaddr);
++        EmitRelocation(code, ctx, WrappedReadMemoryLinkTarget(bitsize));
++        if (ordered) {
++            code.DMB(oaknut::BarrierOp::ISH);
++        }
++        code.MOV(Rvalue.toX(), Xscratch0);
++        ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
++        code.B(*end);
++    });
++
++    code.l(*end);
++    if (ctx.simple_exclusive_write) {
++        // Where the count is, which a simple pair has no use for, it counts the tries of its store: none yet.
++        code.STP(XZR, Rvalue->toX(), Xstate, reservation + offsetof(ExclusiveReservation, count_pointer));
++    } else {
++        code.STR(Rvalue->toX(), Xstate, reservation + offsetof(ExclusiveReservation, value));
++    }
++}
++
++// With the value in Xscratch0 and its address in Xscratch1: the first half of the host's own exclusive pair, its value in
++// Xscratch2, and the flags of comparing the two.
++template<size_t bitsize>
++void EmitLoadExclusiveAndCompare(oaknut::CodeGenerator& code, bool acquire) {
++    if constexpr (bitsize == 8) {
++        acquire ? code.LDAXRB(Wscratch2, Xscratch1) : code.LDXRB(Wscratch2, Xscratch1);
++        code.CMP(Wscratch2, Wscratch0, UXTB);
++    } else if constexpr (bitsize == 16) {
++        acquire ? code.LDAXRH(Wscratch2, Xscratch1) : code.LDXRH(Wscratch2, Xscratch1);
++        code.CMP(Wscratch2, Wscratch0, UXTH);
++    } else if constexpr (bitsize == 32) {
++        acquire ? code.LDAXR(Wscratch2, Xscratch1) : code.LDXR(Wscratch2, Xscratch1);
++        code.CMP(Wscratch2, Wscratch0);
++    } else {
++        acquire ? code.LDAXR(Xscratch2, Xscratch1) : code.LDXR(Xscratch2, Xscratch1);
++        code.CMP(Xscratch2, Xscratch0);
++    }
++}
++
++// The second half.
++template<size_t bitsize, typename ValueReg>
++void EmitStoreExclusive(oaknut::CodeGenerator& code, bool ordered, oaknut::WReg Wstatus, ValueReg Rvalue) {
++    if constexpr (bitsize == 8) {
++        ordered ? code.STLXRB(Wstatus, Rvalue, Xscratch1) : code.STXRB(Wstatus, Rvalue, Xscratch1);
++    } else if constexpr (bitsize == 16) {
++        ordered ? code.STLXRH(Wstatus, Rvalue, Xscratch1) : code.STXRH(Wstatus, Rvalue, Xscratch1);
++    } else {
++        ordered ? code.STLXR(Wstatus, Rvalue, Xscratch1) : code.STXR(Wstatus, Rvalue, Xscratch1);
++    }
++}
++
++// A fault at any of the locations goes on at the place that is emitted next.
++void PatchExclusiveWrite(oaknut::CodeGenerator& code, EmitContext& ctx, DoNotFastmemMarker marker, std::initializer_list<CodePtr> locations) {
++    for (const auto location : locations) {
++        ctx.ebi.fastmem_patch_info.emplace_back(
++            location - ctx.ebi.entry_point,
++            FastmemPatchInfo{
++                .marker = marker,
++                .fc = FakeCall{
++                    .call_pc = mcl::bit_cast<u64>(code.xptr<void*>()),
++                },
++                .recompile = ctx.conf.recompile_on_fastmem_failure,
++            });
++    }
++}
++
++// An exclusive store that counts itself, with the reservation in the JIT state. It ends at `end` with the status, and returns
++// what emits the rest of it, for a place that nothing runs into.
++template<size_t bitsize, typename ValueReg>
++std::function<void()> EmitCountedExclusiveWrite(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker, bool ordered, oaknut::XReg Xaddr, ValueReg Rvalue, oaknut::WReg Wstatus, SharedLabel end) {
++    const size_t reservation = *ctx.conf.state_exclusive_reservation_offset;
++    SharedLabel differs = GenSharedLabel(), written = GenSharedLabel();
++    oaknut::Label count_again, value_again;
++
++    // The count, from what the load read to one more. No order is needed: the load has read this very count already, with the
++    // order that puts the value's accesses behind the store that left it, and a store that finds another count does nothing.
++    code.MOV(Wstatus, 1);
++    code.LDP(Xscratch0, Xscratch1, Xstate, reservation + offsetof(ExclusiveReservation, count));
++    code.l(count_again);
++    code.LDXR(Xscratch2, Xscratch1);
++    code.CMP(Xscratch2, Xscratch0);
++    code.B(NE, *end);
++    code.ADD(Xscratch2, Xscratch2, 1);
++    code.STXR(Wstatus, Xscratch2, Xscratch1);
++    code.CBNZ(Wstatus, count_again);
++
++    // The value, from what the load read.
++    code.ADD(Xscratch1, Xfastmem, Xaddr.toW(), UXTW);
++    code.LDR(Xscratch0, Xstate, reservation + offsetof(ExclusiveReservation, value));
++    code.l(value_again);
++    const auto load_location = code.xptr<CodePtr>();
++    EmitLoadExclusiveAndCompare<bitsize>(code, false);
++    code.B(NE, *differs);
++    const auto store_location = code.xptr<CodePtr>();
++    EmitStoreExclusive<bitsize>(code, ordered, Wstatus, Rvalue);
++    code.CBNZ(Wstatus, value_again);
++    code.l(*written);
++
++    // Even again, also behind a fault: other threads could not store here any more. STLR: whoever reads this count reads the
++    // value as it is now.
++    const auto count_done = [&code, reservation] {
++        code.LDP(Xscratch0, Xscratch1, Xstate, reservation + offsetof(ExclusiveReservation, count));
++        code.ADD(Xscratch0, Xscratch0, ExclusiveMonitor::WRITE_COUNT_STEP);
++        code.STLR(Xscratch0, Xscratch1);
++    };
++    count_done();
++
++    return [=, &code, &ctx] {
++        code.l(*differs);
++        code.MOV(Wstatus, 1);
++        code.B(*written);
++
++        // Only entered by a fault, of either of the two.
++        PatchExclusiveWrite(code, ctx, marker, {load_location, store_location});
++        code.MOV(Xscratch0, Xaddr);
++        code.MOV(Xscratch1, Rvalue.toX());
++        EmitRelocation(code, ctx, WrappedExclusiveWriteMemoryLinkTarget(bitsize));
++        code.MOV(Wstatus, Wscratch0);
++        count_done();
++        ctx.conf.emit_check_memory_abort(code, ctx, inst, *end);
++        code.B(*end);
++    };
++}
++
++template<size_t bitsize>
++void FastmemEmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
++    const size_t reservation = *ctx.conf.state_exclusive_reservation_offset;
++
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++    auto Rvalue = ctx.reg_alloc.ReadReg<std::max<std::size_t>(bitsize, 32)>(args[2]);
++    auto Wstatus = ctx.reg_alloc.WriteW(inst);
++    const bool ordered = IsOrdered(args[3].GetImmediateAccType());
++    ctx.fpsr.Spill();
++    ctx.reg_alloc.SpillFlags();
++    RegAlloc::Realize(Xaddr, Rvalue, Wstatus);
++
++    SharedLabel end = GenSharedLabel();
++
++    // Without an exclusive load before it, or with one of another address, the store fails. It is the load's only one.
++    code.LDR(Wscratch0, Xstate, ctx.conf.state_exclusive_state_offset);
++    code.MOV(*Wstatus, 1);
++    code.CBZ(Wscratch0, *end);
++    code.STR(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
++    code.LDR(Wscratch0, Xstate, reservation + offsetof(ExclusiveReservation, address));
++    code.CMP(Wscratch0, Xaddr->toW());
++    code.B(NE, *end);
++
++    ctx.deferred_emits.emplace_back(EmitCountedExclusiveWrite<bitsize>(code, ctx, inst, marker, ordered, *Xaddr, *Rvalue, *Wstatus, end));
++
++    code.l(*end);
++}
++
++// The store of a pair with nothing but work on registers in it: it counts itself only where a mark asks for that.
++template<size_t bitsize>
++void FastmemEmitSimpleExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst, DoNotFastmemMarker marker) {
++    const size_t reservation = *ctx.conf.state_exclusive_reservation_offset;
++
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    auto Xaddr = ctx.reg_alloc.ReadX(args[1]);
++    auto Rvalue = ctx.reg_alloc.ReadReg<std::max<std::size_t>(bitsize, 32)>(args[2]);
++    auto Wstatus = ctx.reg_alloc.WriteW(inst);
++    const bool ordered = IsOrdered(args[3].GetImmediateAccType());
++    ctx.fpsr.Spill();
++    ctx.reg_alloc.SpillFlags();
++    RegAlloc::Realize(Xaddr, Rvalue, Wstatus);
++
++    SharedLabel again = GenSharedLabel(), counted = GenSharedLabel(), failed = GenSharedLabel(), differs = GenSharedLabel(), end = GenSharedLabel();
++
++    // An exclusive load from before this pair is over as well.
++    code.STR(WZR, Xstate, ctx.conf.state_exclusive_state_offset);
++    const oaknut::XReg Xcount = Wstatus->toX();
++    EmitWriteCountAddress(code, ctx, Xcount, Xaddr->toW(), Xscratch1);
++    code.LDR(Xscratch0, Xstate, reservation + offsetof(ExclusiveReservation, value));
++    // The value that is there already: no comparison would tell others of this store, so it counts itself.
++    if constexpr (bitsize < 32) {
++        code.EOR(Wscratch2, Wscratch0, *Rvalue);
++        code.TST(Wscratch2, (1 << bitsize) - 1);
++    } else if constexpr (bitsize == 32) {
++        code.CMP(Wscratch0, *Rvalue);
++    } else {
++        code.CMP(Xscratch0, *Rvalue);
++    }
++    code.B(EQ, *counted);
++
++    code.ADD(Xscratch1, Xfastmem, Xaddr->toW(), UXTW);
++    code.l(*again);
++    const auto load_location = code.xptr<CodePtr>();
++    // Acquire: the count is read behind the value.
++    EmitLoadExclusiveAndCompare<bitsize>(code, true);
++    code.B(NE, *differs);
++    code.LDR(Wscratch2, Xcount);
++    code.TST(Wscratch2, ExclusiveMonitor::WRITE_COUNT_MARK);
++    code.B(NE, *counted);
++    const auto store_location = code.xptr<CodePtr>();
++    EmitStoreExclusive<bitsize>(code, ordered, Wscratch2, *Rvalue);
++    code.CBNZ(Wscratch2, *failed);
++    code.MOV(*Wstatus, WZR);
++
++    ctx.deferred_emits.emplace_back([=, &code, &ctx, Xaddr = *Xaddr, Rvalue = *Rvalue, Wstatus = *Wstatus] {
++        code.l(*differs);
++        code.MOV(Wstatus, 1);
++        code.B(*end);
++
++        // Another thread took the cache line. But a processor may also break its pair over the load between the two halves,
++        // every time: after some tries the store is done in the other way, which has none there.
++        constexpr u64 tries = 16;
++        code.l(*failed);
++        code.LDR(Xscratch2, Xstate, reservation + offsetof(ExclusiveReservation, count_pointer));
++        code.ADD(Xscratch2, Xscratch2, 1);
++        code.STR(Xscratch2, Xstate, reservation + offsetof(ExclusiveReservation, count_pointer));
++        code.CMP(Xscratch2, tries);
++        code.B(NE, *again);
++
++        // As the load would have left it: the count, where it is, and the value. A fault comes here too, since the other way
++        // has one on to the callbacks.
++        PatchExclusiveWrite(code, ctx, marker, {load_location, store_location});
++        code.l(*counted);
++        code.LDAR(Xscratch0, Xcount);
++        code.AND(Xscratch0, Xscratch0, ~u64(1));
++        code.STP(Xscratch0, Xcount, Xstate, reservation + offsetof(ExclusiveReservation, count));
++        const auto rest = EmitCountedExclusiveWrite<bitsize>(code, ctx, inst, marker, ordered, Xaddr, Rvalue, Wstatus, end);
++        code.B(*end);
++        rest();
++    });
++
++    code.l(*end);
++}
++
+ }  // namespace
+ 
+ template<size_t bitsize>
+@@ -669,6 +1005,12 @@ void EmitReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* ins
+ 
+ template<size_t bitsize>
+ void EmitExclusiveReadMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if constexpr (bitsize != 128) {
++        if (const auto marker = ShouldFastmem(ctx, inst); marker && ctx.conf.state_exclusive_reservation_offset) {
++            FastmemEmitExclusiveReadMemory<bitsize>(code, ctx, inst, *marker);
++            return;
++        }
++    }
+     CallbackOnlyEmitExclusiveReadMemory<bitsize>(code, ctx, inst);
+ }
+ 
+@@ -685,6 +1027,16 @@ void EmitWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* in
+ 
+ template<size_t bitsize>
+ void EmitExclusiveWriteMemory(oaknut::CodeGenerator& code, EmitContext& ctx, IR::Inst* inst) {
++    if constexpr (bitsize != 128) {
++        if (const auto marker = ShouldFastmem(ctx, inst); marker && ctx.conf.state_exclusive_reservation_offset) {
++            if (inst == ctx.simple_exclusive_write) {
++                FastmemEmitSimpleExclusiveWriteMemory<bitsize>(code, ctx, inst, *marker);
++            } else {
++                FastmemEmitExclusiveWriteMemory<bitsize>(code, ctx, inst, *marker);
++            }
++            return;
++        }
++    }
+     CallbackOnlyEmitExclusiveWriteMemory<bitsize>(code, ctx, inst);
+ }
+ 
+diff --git a/src/dynarmic/backend/arm64/emit_context.h b/src/dynarmic/backend/arm64/emit_context.h
+index 34bf4080..419becd7 100644
+--- a/src/dynarmic/backend/arm64/emit_context.h
++++ b/src/dynarmic/backend/arm64/emit_context.h
+@@ -43,6 +43,9 @@ struct EmitContext {
+ 
+     std::vector<std::function<void()>> deferred_emits;
+ 
++    /// The exclusive store of the pair whose load was last, if nothing but work on registers is between the two.
++    const IR::Inst* simple_exclusive_write = nullptr;
++
+     /// Where the values of the A32Set...OnMemoryAbort instructions are: that is also where they are in the code behind the
+     /// block, for which they are.
+     std::map<const IR::Inst*, HostLoc> location_on_memory_abort = {};
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
+index d00617e8..f4111246 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64.h
++++ b/src/dynarmic/backend/x64/a32_emit_x64.h
+@@ -129,6 +129,11 @@ protected:
+     void EmitExclusiveReadMemoryInline(A32EmitContext& ctx, IR::Inst* inst);
+     template<std::size_t bitsize, auto callback>
+     void EmitExclusiveWriteMemoryInline(A32EmitContext& ctx, IR::Inst* inst);
++    bool CountsExclusiveWrites() const;
++    template<std::size_t bitsize>
++    void EmitExclusiveReadMemoryCounted(A32EmitContext& ctx, IR::Inst* inst);
++    template<std::size_t bitsize>
++    void EmitExclusiveWriteMemoryCounted(A32EmitContext& ctx, IR::Inst* inst);
+ 
+     // Terminal instruction emitters
+     void EmitSetUpperLocationDescriptor(IR::LocationDescriptor new_location, IR::LocationDescriptor old_location);
+diff --git a/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp b/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
+index a85249b5..01133da7 100644
+--- a/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
++++ b/src/dynarmic/backend/x64/a32_emit_x64_memory.cpp
+@@ -171,8 +171,139 @@ void A32EmitX64::EmitA32ClearExclusive(A32EmitContext&, IR::Inst*) {
+     code.mov(code.byte[r15 + offsetof(A32JitState, exclusive_state)], u8(0));
+ }
+ 
++// Exclusive accesses without the global monitor's lock: ExclusiveMonitor::WriteCount says how they work.
++bool A32EmitX64::CountsExclusiveWrites() const {
++    return conf.fastmem_exclusive_access && conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreGlobalMonitor) && exception_handler.SupportsFastmem();
++}
++
++template<std::size_t bitsize>
++void A32EmitX64::EmitExclusiveReadMemoryCounted(A32EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++    const Xbyak::Reg64 value = ctx.reg_alloc.ScratchGpr();
++    const Xbyak::Reg64 pointer = ctx.reg_alloc.ScratchGpr();
++    const Xbyak::Reg64 count = ctx.reg_alloc.ScratchGpr();
++
++    // A processor loads in order, and a store behind another one is seen behind it: no fence, and no locked load. Those that
++    // a guest needs are instructions of its own.
++    const auto wrapped_fn = read_fallbacks[std::make_tuple(false, bitsize, vaddr.getIdx(), value.getIdx())];
++
++    code.mov(code.byte[r15 + offsetof(A32JitState, exclusive_state)], u8(1));
++    code.mov(dword[r15 + offsetof(A32JitState, exclusive_address)], vaddr.cvt32());
++    code.mov(pointer.cvt32(), vaddr.cvt32());
++    code.shr(pointer.cvt32(), ExclusiveMonitor::WRITE_COUNT_FOLD);
++    code.xor_(pointer.cvt32(), vaddr.cvt32());
++    code.and_(pointer.cvt32(), ExclusiveMonitor::WRITE_COUNT_MASK);
++    code.mov(count, mcl::bit_cast<u64>(conf.global_monitor->WriteCounts()));
++    code.add(pointer, count);
++    code.mov(qword[r15 + offsetof(A32JitState, exclusive_count_pointer)], pointer);
++    // The count before the value.
++    code.mov(count, qword[pointer]);
++    // An odd one, of a store in the middle, becomes one that is over.
++    code.and_(count, -2);
++    code.mov(qword[r15 + offsetof(A32JitState, exclusive_count)], count);
++
++    if (const auto marker = ShouldFastmem(ctx, inst)) {
++        const void* const location = EmitReadMemoryMov<bitsize>(code, value.getIdx(), r13 + vaddr, false);
++        fastmem_patch_info.emplace(
++            mcl::bit_cast<u64>(location),
++            FastmemPatchInfo{
++                mcl::bit_cast<u64>(code.getCurr()),
++                mcl::bit_cast<u64>(wrapped_fn),
++                *marker,
++                conf.recompile_on_exclusive_fastmem_failure,
++            });
++    } else {
++        code.call(wrapped_fn);
++    }
++    code.mov(qword[r15 + offsetof(A32JitState, exclusive_value)], value);
++
++    ctx.reg_alloc.DefineValue(inst, value);
++
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
++template<std::size_t bitsize>
++void A32EmitX64::EmitExclusiveWriteMemoryCounted(A32EmitContext& ctx, IR::Inst* inst) {
++    auto args = ctx.reg_alloc.GetArgumentInfo(inst);
++    ctx.reg_alloc.ScratchGpr(HostLoc::RAX);
++    const Xbyak::Reg64 value = ctx.reg_alloc.UseGpr(args[2]);
++    const Xbyak::Reg64 vaddr = ctx.reg_alloc.UseGpr(args[1]);
++    const Xbyak::Reg64 status = ctx.reg_alloc.ScratchGpr();
++    const Xbyak::Reg64 pointer = ctx.reg_alloc.ScratchGpr();
++
++    const auto wrapped_fn = exclusive_write_fallbacks[std::make_tuple(false, bitsize, vaddr.getIdx(), value.getIdx())];
++
++    SharedLabel end = GenSharedLabel(), written = GenSharedLabel();
++
++    // Without an exclusive load before it, or with one of another address, the store fails. It is the load's only one.
++    code.mov(status.cvt32(), 1);
++    code.cmp(code.byte[r15 + offsetof(A32JitState, exclusive_state)], u8(0));
++    code.je(*end, code.T_NEAR);
++    code.mov(code.byte[r15 + offsetof(A32JitState, exclusive_state)], u8(0));
++    code.cmp(dword[r15 + offsetof(A32JitState, exclusive_address)], vaddr.cvt32());
++    code.jne(*end, code.T_NEAR);
++
++    // The count, from what the load read to one more.
++    code.mov(rax, qword[r15 + offsetof(A32JitState, exclusive_count)]);
++    code.mov(pointer, qword[r15 + offsetof(A32JitState, exclusive_count_pointer)]);
++    code.lea(status, ptr[rax + 1]);
++    code.lock();
++    code.cmpxchg(qword[pointer], status);
++    code.mov(status.cvt32(), 1);  // leaves the flags
++    code.jne(*end, code.T_NEAR);
++
++    // The value, from what the load read.
++    code.mov(rax, qword[r15 + offsetof(A32JitState, exclusive_value)]);
++    if (const auto marker = ShouldFastmem(ctx, inst)) {
++        const void* const location = code.getCurr();
++        code.lock();
++        if constexpr (bitsize == 8) {
++            code.cmpxchg(code.byte[r13 + vaddr], value.cvt8());
++        } else if constexpr (bitsize == 16) {
++            code.cmpxchg(word[r13 + vaddr], value.cvt16());
++        } else if constexpr (bitsize == 32) {
++            code.cmpxchg(dword[r13 + vaddr], value.cvt32());
++        } else {
++            code.cmpxchg(qword[r13 + vaddr], value);
++        }
++        code.setnz(status.cvt8());
++
++        ctx.deferred_emits.emplace_back([=, this] {
++            // Only entered by a fault, behind the call of wrapped_fn, which left whether it stored in al.
++            fastmem_patch_info.emplace(
++                mcl::bit_cast<u64>(location),
++                FastmemPatchInfo{
++                    mcl::bit_cast<u64>(code.getCurr()),
++                    mcl::bit_cast<u64>(wrapped_fn),
++                    *marker,
++                    conf.recompile_on_exclusive_fastmem_failure,
++                });
++            code.cmp(al, 0);
++            code.setz(status.cvt8());
++            code.jmp(*written, code.T_NEAR);
++        });
++    } else {
++        code.call(wrapped_fn);
++        code.cmp(al, 0);
++        code.setz(status.cvt8());
++    }
++
++    code.L(*written);
++    // Even again, also behind a fault: other threads could not store here any more. No lock, since an odd count is this
++    // store's alone, and the processor shows its stores in order.
++    code.add(qword[pointer], ExclusiveMonitor::WRITE_COUNT_STEP - 1);
++    code.L(*end);
++
++    ctx.reg_alloc.DefineValue(inst, status);
++
++    EmitCheckMemoryAbort(ctx, inst);
++}
++
+ void A32EmitX64::EmitA32ExclusiveReadMemory8(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveReadMemoryCounted<8>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveReadMemoryInline<8, &A32::UserCallbacks::MemoryRead8>(ctx, inst);
+     } else {
+         EmitExclusiveReadMemory<8, &A32::UserCallbacks::MemoryRead8>(ctx, inst);
+@@ -180,7 +311,9 @@ void A32EmitX64::EmitA32ExclusiveReadMemory8(A32EmitContext& ctx, IR::Inst* inst
+ }
+ 
+ void A32EmitX64::EmitA32ExclusiveReadMemory16(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveReadMemoryCounted<16>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveReadMemoryInline<16, &A32::UserCallbacks::MemoryRead16>(ctx, inst);
+     } else {
+         EmitExclusiveReadMemory<16, &A32::UserCallbacks::MemoryRead16>(ctx, inst);
+@@ -188,7 +321,9 @@ void A32EmitX64::EmitA32ExclusiveReadMemory16(A32EmitContext& ctx, IR::Inst* ins
+ }
+ 
+ void A32EmitX64::EmitA32ExclusiveReadMemory32(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveReadMemoryCounted<32>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveReadMemoryInline<32, &A32::UserCallbacks::MemoryRead32>(ctx, inst);
+     } else {
+         EmitExclusiveReadMemory<32, &A32::UserCallbacks::MemoryRead32>(ctx, inst);
+@@ -196,7 +331,9 @@ void A32EmitX64::EmitA32ExclusiveReadMemory32(A32EmitContext& ctx, IR::Inst* ins
+ }
+ 
+ void A32EmitX64::EmitA32ExclusiveReadMemory64(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveReadMemoryCounted<64>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveReadMemoryInline<64, &A32::UserCallbacks::MemoryRead64>(ctx, inst);
+     } else {
+         EmitExclusiveReadMemory<64, &A32::UserCallbacks::MemoryRead64>(ctx, inst);
+@@ -204,7 +341,9 @@ void A32EmitX64::EmitA32ExclusiveReadMemory64(A32EmitContext& ctx, IR::Inst* ins
+ }
+ 
+ void A32EmitX64::EmitA32ExclusiveWriteMemory8(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveWriteMemoryCounted<8>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveWriteMemoryInline<8, &A32::UserCallbacks::MemoryWriteExclusive8>(ctx, inst);
+     } else {
+         EmitExclusiveWriteMemory<8, &A32::UserCallbacks::MemoryWriteExclusive8>(ctx, inst);
+@@ -212,7 +351,9 @@ void A32EmitX64::EmitA32ExclusiveWriteMemory8(A32EmitContext& ctx, IR::Inst* ins
+ }
+ 
+ void A32EmitX64::EmitA32ExclusiveWriteMemory16(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveWriteMemoryCounted<16>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveWriteMemoryInline<16, &A32::UserCallbacks::MemoryWriteExclusive16>(ctx, inst);
+     } else {
+         EmitExclusiveWriteMemory<16, &A32::UserCallbacks::MemoryWriteExclusive16>(ctx, inst);
+@@ -220,7 +361,9 @@ void A32EmitX64::EmitA32ExclusiveWriteMemory16(A32EmitContext& ctx, IR::Inst* in
+ }
+ 
+ void A32EmitX64::EmitA32ExclusiveWriteMemory32(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveWriteMemoryCounted<32>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveWriteMemoryInline<32, &A32::UserCallbacks::MemoryWriteExclusive32>(ctx, inst);
+     } else {
+         EmitExclusiveWriteMemory<32, &A32::UserCallbacks::MemoryWriteExclusive32>(ctx, inst);
+@@ -228,7 +371,9 @@ void A32EmitX64::EmitA32ExclusiveWriteMemory32(A32EmitContext& ctx, IR::Inst* in
+ }
+ 
+ void A32EmitX64::EmitA32ExclusiveWriteMemory64(A32EmitContext& ctx, IR::Inst* inst) {
+-    if (conf.fastmem_exclusive_access) {
++    if (CountsExclusiveWrites()) {
++        EmitExclusiveWriteMemoryCounted<64>(ctx, inst);
++    } else if (conf.fastmem_exclusive_access) {
+         EmitExclusiveWriteMemoryInline<64, &A32::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
+     } else {
+         EmitExclusiveWriteMemory<64, &A32::UserCallbacks::MemoryWriteExclusive64>(ctx, inst);
+diff --git a/src/dynarmic/backend/x64/a32_jitstate.h b/src/dynarmic/backend/x64/a32_jitstate.h
+index cc13abf8..6f700285 100644
+--- a/src/dynarmic/backend/x64/a32_jitstate.h
++++ b/src/dynarmic/backend/x64/a32_jitstate.h
+@@ -44,6 +44,12 @@ struct A32JitState {
+ 
+     // Exclusive state
+     u32 exclusive_state = 0;
++    // With Unsafe_IgnoreGlobalMonitor, of the last exclusive load: its address, the value, and the count of exclusive
++    // stores there (ExclusiveMonitor::WriteCount) as it was before the value was read, and where that count is.
++    u32 exclusive_address = 0;
++    u64 exclusive_value = 0;
++    u64 exclusive_count = 0;
++    u64 exclusive_count_pointer = 0;
+ 
+     static constexpr size_t RSBSize = 8;  // MUST be a power of 2.
+     static constexpr size_t RSBPtrMask = RSBSize - 1;
+diff --git a/src/dynarmic/interface/exclusive_monitor.h b/src/dynarmic/interface/exclusive_monitor.h
+index 48136758..b4651862 100644
+--- a/src/dynarmic/interface/exclusive_monitor.h
++++ b/src/dynarmic/interface/exclusive_monitor.h
+@@ -62,6 +62,40 @@ public:
+         return result;
+     }
+ 
++    /// With Unsafe_IgnoreGlobalMonitor exclusive accesses do not take the lock, and nothing is marked. An exclusive store
++    /// then is a compare-and-swap against the value that the load read, which does not see a store in between that wrote
++    /// the same value again. Therefore the exclusive stores to the same eight bytes count themselves:
++    ///  - A load reads the count, then the value. An odd count belongs to a store that is in the middle: the load
++    ///    remembers the even number below, which the count never is again, and so its store fails. Nothing waits.
++    ///  - A store swaps the count from what its load read to one more, and fails when it is another. It then swaps the
++    ///    value, and whether that worked or not, makes the count what it was and WRITE_COUNT_STEP.
++    /// So no exclusive store is done between a load's reading of the value and the swap of the store that follows it.
++    /// A count serves several addresses, eight bytes each: a store to one can make a store to another fail, and the
++    /// program tries again, as it has to anyway.
++    ///
++    /// The counts are memory that all threads write, and cost as much as the value itself where several threads store to
++    /// one address. On arm64 a store leaves them alone when nobody needs them:
++    ///  - A load and its store with nothing but work on registers between them, as an addition has, cannot tell that the
++    ///    value was another for a while. For themselves, they need no count: swapping the value is enough.
++    ///  - Other loads put WRITE_COUNT_MARK on the count before they read the value, and every store counts
++    ///    itself where the mark is. The store looks for it between the two halves of the host's own exclusive pair, so
++    ///    that of the stores done after a marking load's reading one at most has not seen the mark, the first. The value
++    ///    tells that one, since a store of the value that is there already counts itself in any case.
++    ///  - The end of a store in the middle wipes out a mark that came meanwhile. The store of the load that put it there
++    ///    fails in any case, and the next load puts it there again.
++    std::atomic<std::uint64_t>& WriteCount(VAddr address) {
++        return write_counts[((address ^ (address >> WRITE_COUNT_FOLD)) & WRITE_COUNT_MASK) / sizeof(std::uint64_t)];
++    }
++    /// For code that finds the count of an address itself. The counts lie as the memory they belong to does: those of one
++    /// cache line share one, so that threads which work on different lines do not meet here either. The bits above are
++    /// folded in, since threads have the same things at the same place of their stacks.
++    static constexpr size_t WRITE_COUNTS = 1 << 13;
++    static constexpr int WRITE_COUNT_FOLD = 14;
++    static constexpr std::uint32_t WRITE_COUNT_MASK = (WRITE_COUNTS - 1) * sizeof(std::uint64_t);
++    static constexpr std::uint64_t WRITE_COUNT_MARK = 2;
++    static constexpr std::uint64_t WRITE_COUNT_STEP = 4;
++    const void* WriteCounts() const { return write_counts.data(); }
++
+     /// Unmark everything.
+     void Clear();
+     /// Unmark processor id
+@@ -83,6 +117,7 @@ private:
+     SpinLock lock;
+     std::vector<VAddr> exclusive_addresses;
+     std::vector<Vector> exclusive_values;
++    alignas(64) std::array<std::atomic<std::uint64_t>, WRITE_COUNTS> write_counts{};
+ };
+ 
+ }  // namespace Dynarmic
