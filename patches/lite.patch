@@ -1,0 +1,339 @@
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -671,7 +671,6 @@
+     IR::Block ir_block = A32::Translate(A32::LocationDescriptor{descriptor}, callbacks, {conf.arch_version, conf.define_unpredictable_behaviour, conf.hook_hint_instructions, conf.check_halt_on_memory_access});
+ 
+     Optimization::PolyfillPass(ir_block, {});
+-    Optimization::NamingPass(ir_block);
+     if (conf.HasOptimization(OptimizationFlag::GetSetElimination)) {
+         Optimization::A32GetSetElimination(ir_block, {.convert_nzc_to_nz = true, .memory_access_may_abort = conf.check_halt_on_memory_access, .memory_abort_is_out_of_line = conf.page_table != nullptr});
+         Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+@@ -682,7 +681,6 @@
+         Optimization::DeadCodeElimination(ir_block, conf.check_halt_on_memory_access);
+     }
+     Optimization::IdentityRemovalPass(ir_block);
+-    Optimization::VerificationPass(ir_block);
+ 
+     return ir_block;
+ }
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -99,11 +99,7 @@
+     cache_clears++;
+ }
+ 
+-void AddressSpace::DumpDisassembly() const {
+-    for (u32* ptr = mem.ptr(); ptr < code.xptr<u32*>(); ptr++) {
+-        std::printf("%s", Common::DisassembleAArch64(*ptr, mcl::bit_cast<u64>(ptr)).c_str());
+-    }
+-}
++void AddressSpace::DumpDisassembly() const {}
+ 
+ size_t AddressSpace::GetRemainingSize() {
+     return code_cache_size - static_cast<size_t>(code.offset());
+--- a/src/dynarmic/backend/arm64/emit_arm64.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64.cpp
+@@ -11,7 +11,6 @@
+ #include "dynarmic/backend/arm64/emit_context.h"
+ #include "dynarmic/backend/arm64/fpsr_manager.h"
+ #include "dynarmic/backend/arm64/reg_alloc.h"
+-#include "dynarmic/backend/arm64/verbose_debugging_output.h"
+ #include "dynarmic/ir/basic_block.h"
+ #include "dynarmic/ir/microinstruction.h"
+ #include "dynarmic/ir/opcodes.h"
+@@ -192,10 +191,6 @@
+ }
+ 
+ EmittedBlockInfo EmitArm64(oaknut::CodeGenerator& code, IR::Block block, const EmitConfig& conf, FastmemManager& fastmem_manager) {
+-    if (conf.very_verbose_debugging_output) {
+-        std::puts(IR::DumpBlock(block).c_str());
+-    }
+-
+     EmittedBlockInfo ebi;
+ 
+     FpsrManager fpsr_manager{code, conf.state_fpsr_offset, !conf.HasOptimization(OptimizationFlag::Unsafe_IgnoreFPSR)};
+@@ -217,8 +212,7 @@
+         code.l(pass);
+     }
+ 
+-    // Its own function, by its address in this process.
+-    ebi.own_addresses = conf.very_verbose_debugging_output;
++    ebi.own_addresses = false;
+ 
+     for (auto iter = block.begin(); iter != block.end(); ++iter) {
+         IR::Inst* inst = &*iter;
+@@ -229,22 +223,7 @@
+         }
+ 
+         switch (inst->GetOpcode()) {
+-#define OPCODE(name, type, ...)                    \
+-    case IR::Opcode::name:                         \
+-        EmitIR<IR::Opcode::name>(code, ctx, inst); \
+-        break;
+-#define A32OPC(name, type, ...)                         \
+-    case IR::Opcode::A32##name:                         \
+-        EmitIR<IR::Opcode::A32##name>(code, ctx, inst); \
+-        break;
+-#define A64OPC(name, type, ...)                         \
+-    case IR::Opcode::A64##name:                         \
+-        EmitIR<IR::Opcode::A64##name>(code, ctx, inst); \
+-        break;
+-#include "dynarmic/ir/opcodes.inc"
+-#undef OPCODE
+-#undef A32OPC
+-#undef A64OPC
++#include "used_opcodes.inc"
+         default:
+             ASSERT_FALSE("Invalid opcode: {}", inst->GetOpcode());
+             break;
+@@ -252,10 +231,6 @@
+ 
+         reg_alloc.UpdateAllUses();
+         reg_alloc.AssertAllUnlocked();
+-
+-        if (conf.very_verbose_debugging_output) {
+-            EmitVerboseDebuggingOutput(code, ctx);
+-        }
+     }
+ 
+     fpsr_manager.Spill();
+--- a/src/dynarmic/frontend/A32/decoder/decode.cpp
++++ b/src/dynarmic/frontend/A32/decoder/decode.cpp
+@@ -0,0 +1,13 @@
++#include "dynarmic/frontend/A32/decoder/decode.h"
++#include "dynarmic/frontend/A32/translate/impl/a32_translate_impl.h"
++namespace Dynarmic::A32{
++namespace{
++template<u32 M,u32 S>struct Field{static constexpr u32 mask=M,shift=S;};
++template<class... A,class... F>bool Pass(bool(TranslatorVisitor::*fn)(A...),TranslatorVisitor& v,[[maybe_unused]]u32 i,F...){return (v.*fn)(static_cast<A>((i&F::mask)>>F::shift)...);}
++template<auto Fn,class... F>bool Call(TranslatorVisitor& v,u32 i){return Pass(Fn,v,i,F{}...);}
++template<class P>const Decoded* Find(const Decoded* table,const P* place,u32 i){
++for(;;place++)if(const Decoded& d=table[*place];(i&d.mask)==d.expected)return d.call?&d:nullptr;
++}
++}
++#include "decode_tables.inc"
++}
+--- a/src/dynarmic/frontend/A32/decoder/decode.h
++++ b/src/dynarmic/frontend/A32/decoder/decode.h
+@@ -0,0 +1,13 @@
++#pragma once
++#include <mcl/stdint.hpp>
++namespace Dynarmic::A32{
++struct TranslatorVisitor;
++struct Decoded{u32 mask,expected;bool(*call)(TranslatorVisitor&,u32);};
++const Decoded* DecodeArm(u32 instruction);
++const Decoded* DecodeThumb16(u32 instruction);
++const Decoded* DecodeThumb32(u32 instruction);
++const Decoded* DecodeAsimd(u32 instruction);
++const Decoded* DecodeVfpAlways(u32 instruction);
++const Decoded* DecodeVfp(u32 instruction);
++inline const Decoded* DecodeFloat(u32 instruction){return instruction>>28==15?DecodeVfpAlways(instruction):DecodeVfp(instruction);}
++}
+--- a/src/dynarmic/frontend/A32/translate/translate_arm.cpp
++++ b/src/dynarmic/frontend/A32/translate/translate_arm.cpp
+@@ -7,9 +7,7 @@
+ 
+ #include "dynarmic/frontend/A32/a32_location_descriptor.h"
+ #include "dynarmic/frontend/A32/a32_types.h"
+-#include "dynarmic/frontend/A32/decoder/arm.h"
+-#include "dynarmic/frontend/A32/decoder/asimd.h"
+-#include "dynarmic/frontend/A32/decoder/vfp.h"
++#include "dynarmic/frontend/A32/decoder/decode.h"
+ #include "dynarmic/frontend/A32/translate/a32_translate.h"
+ #include "dynarmic/frontend/A32/translate/conditional_state.h"
+ #include "dynarmic/frontend/A32/translate/impl/a32_translate_impl.h"
+@@ -43,12 +41,12 @@
+             ticks_for_instruction = tcb->GetTicksForCode(false, arm_pc, *arm_instruction);
+             const RestartableInstruction restartable{block, options};
+ 
+-            if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(*arm_instruction)) {
+-                should_continue = vfp_decoder->get().call(visitor, *arm_instruction);
+-            } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(*arm_instruction)) {
+-                should_continue = asimd_decoder->get().call(visitor, *arm_instruction);
+-            } else if (const auto decoder = DecodeArm<TranslatorVisitor>(*arm_instruction)) {
+-                should_continue = decoder->get().call(visitor, *arm_instruction);
++            if (const auto vfp_decoder = DecodeFloat(*arm_instruction)) {
++                should_continue = vfp_decoder->call(visitor, *arm_instruction);
++            } else if (const auto asimd_decoder = DecodeAsimd(*arm_instruction)) {
++                should_continue = asimd_decoder->call(visitor, *arm_instruction);
++            } else if (const auto decoder = DecodeArm(*arm_instruction)) {
++                should_continue = decoder->call(visitor, *arm_instruction);
+             } else {
+                 should_continue = visitor.arm_UDF();
+             }
+@@ -94,12 +92,12 @@
+ 
+     const u64 ticks_for_instruction = 1;
+ 
+-    if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(arm_instruction)) {
+-        should_continue = vfp_decoder->get().call(visitor, arm_instruction);
+-    } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(arm_instruction)) {
+-        should_continue = asimd_decoder->get().call(visitor, arm_instruction);
+-    } else if (const auto decoder = DecodeArm<TranslatorVisitor>(arm_instruction)) {
+-        should_continue = decoder->get().call(visitor, arm_instruction);
++    if (const auto vfp_decoder = DecodeFloat(arm_instruction)) {
++        should_continue = vfp_decoder->call(visitor, arm_instruction);
++    } else if (const auto asimd_decoder = DecodeAsimd(arm_instruction)) {
++        should_continue = asimd_decoder->call(visitor, arm_instruction);
++    } else if (const auto decoder = DecodeArm(arm_instruction)) {
++        should_continue = decoder->call(visitor, arm_instruction);
+     } else {
+         should_continue = visitor.arm_UDF();
+     }
+--- a/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
++++ b/src/dynarmic/frontend/A32/translate/translate_thumb.cpp
+@@ -11,10 +11,7 @@
+ 
+ #include "dynarmic/frontend/A32/a32_ir_emitter.h"
+ #include "dynarmic/frontend/A32/a32_location_descriptor.h"
+-#include "dynarmic/frontend/A32/decoder/asimd.h"
+-#include "dynarmic/frontend/A32/decoder/thumb16.h"
+-#include "dynarmic/frontend/A32/decoder/thumb32.h"
+-#include "dynarmic/frontend/A32/decoder/vfp.h"
++#include "dynarmic/frontend/A32/decoder/decode.h"
+ #include "dynarmic/frontend/A32/translate/a32_translate.h"
+ #include "dynarmic/frontend/A32/translate/conditional_state.h"
+ #include "dynarmic/frontend/A32/translate/impl/a32_translate_impl.h"
+@@ -128,24 +125,24 @@
+ 
+             if (IsUnconditionalInstruction(is_thumb_16, thumb_instruction) || visitor.ThumbConditionPassed()) {
+                 if (is_thumb_16) {
+-                    if (const auto decoder = DecodeThumb16<TranslatorVisitor>(static_cast<u16>(thumb_instruction))) {
+-                        should_continue = decoder->get().call(visitor, static_cast<u16>(thumb_instruction));
++                    if (const auto decoder = DecodeThumb16(static_cast<u16>(thumb_instruction))) {
++                        should_continue = decoder->call(visitor, static_cast<u16>(thumb_instruction));
+                     } else {
+                         should_continue = visitor.thumb16_UDF();
+                     }
+                 } else {
+                     if (MaybeVFPOrASIMDInstruction(thumb_instruction)) {
+-                        if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(thumb_instruction)) {
+-                            should_continue = vfp_decoder->get().call(visitor, thumb_instruction);
+-                        } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(ConvertASIMDInstruction(thumb_instruction))) {
+-                            should_continue = asimd_decoder->get().call(visitor, ConvertASIMDInstruction(thumb_instruction));
+-                        } else if (const auto decoder = DecodeThumb32<TranslatorVisitor>(thumb_instruction)) {
+-                            should_continue = decoder->get().call(visitor, thumb_instruction);
++                        if (const auto vfp_decoder = DecodeFloat(thumb_instruction)) {
++                            should_continue = vfp_decoder->call(visitor, thumb_instruction);
++                        } else if (const auto asimd_decoder = DecodeAsimd(ConvertASIMDInstruction(thumb_instruction))) {
++                            should_continue = asimd_decoder->call(visitor, ConvertASIMDInstruction(thumb_instruction));
++                        } else if (const auto decoder = DecodeThumb32(thumb_instruction)) {
++                            should_continue = decoder->call(visitor, thumb_instruction);
+                         } else {
+                             should_continue = visitor.thumb32_UDF();
+                         }
+-                    } else if (const auto decoder = DecodeThumb32<TranslatorVisitor>(thumb_instruction)) {
+-                        should_continue = decoder->get().call(visitor, thumb_instruction);
++                    } else if (const auto decoder = DecodeThumb32(thumb_instruction)) {
++                        should_continue = decoder->call(visitor, thumb_instruction);
+                     } else {
+                         should_continue = visitor.thumb32_UDF();
+                     }
+@@ -193,25 +190,25 @@
+     const u64 ticks_for_instruction = 1;
+ 
+     if (is_thumb_16) {
+-        if (const auto decoder = DecodeThumb16<TranslatorVisitor>(static_cast<u16>(thumb_instruction))) {
+-            should_continue = decoder->get().call(visitor, static_cast<u16>(thumb_instruction));
++        if (const auto decoder = DecodeThumb16(static_cast<u16>(thumb_instruction))) {
++            should_continue = decoder->call(visitor, static_cast<u16>(thumb_instruction));
+         } else {
+             should_continue = visitor.thumb16_UDF();
+         }
+     } else {
+         thumb_instruction = mcl::bit::swap_halves_32(thumb_instruction);
+         if (MaybeVFPOrASIMDInstruction(thumb_instruction)) {
+-            if (const auto vfp_decoder = DecodeVFP<TranslatorVisitor>(thumb_instruction)) {
+-                should_continue = vfp_decoder->get().call(visitor, thumb_instruction);
+-            } else if (const auto asimd_decoder = DecodeASIMD<TranslatorVisitor>(ConvertASIMDInstruction(thumb_instruction))) {
+-                should_continue = asimd_decoder->get().call(visitor, ConvertASIMDInstruction(thumb_instruction));
+-            } else if (const auto decoder = DecodeThumb32<TranslatorVisitor>(thumb_instruction)) {
+-                should_continue = decoder->get().call(visitor, thumb_instruction);
++            if (const auto vfp_decoder = DecodeFloat(thumb_instruction)) {
++                should_continue = vfp_decoder->call(visitor, thumb_instruction);
++            } else if (const auto asimd_decoder = DecodeAsimd(ConvertASIMDInstruction(thumb_instruction))) {
++                should_continue = asimd_decoder->call(visitor, ConvertASIMDInstruction(thumb_instruction));
++            } else if (const auto decoder = DecodeThumb32(thumb_instruction)) {
++                should_continue = decoder->call(visitor, thumb_instruction);
+             } else {
+                 should_continue = visitor.thumb32_UDF();
+             }
+-        } else if (const auto decoder = DecodeThumb32<TranslatorVisitor>(thumb_instruction)) {
+-            should_continue = decoder->get().call(visitor, thumb_instruction);
++        } else if (const auto decoder = DecodeThumb32(thumb_instruction)) {
++            should_continue = decoder->call(visitor, thumb_instruction);
+         } else {
+             should_continue = visitor.thumb32_UDF();
+         }
+--- a/src/dynarmic/ir/opcodes.cpp
++++ b/src/dynarmic/ir/opcodes.cpp
+@@ -6,7 +6,10 @@
+ #include "dynarmic/ir/opcodes.h"
+ 
+ #include <array>
+-#include <vector>
++#include <initializer_list>
++#include <string>
++
++#include <mcl/stdint.hpp>
+ 
+ #include "dynarmic/ir/type.h"
+ 
+@@ -17,9 +20,15 @@
+ namespace OpcodeInfo {
+ 
+ struct Meta {
+-    const char* name;
+-    Type type;
+-    std::vector<Type> arg_types;
++    u16 type;
++    u8 count;
++    std::array<u16, 5> args;
++
++    constexpr Meta(Type type, std::initializer_list<Type> list)
++            : type{static_cast<u16>(type)}, count{static_cast<u8>(list.size())}, args{} {
++        for (size_t i = 0; i < list.size(); i++)
++            args[i] = static_cast<u16>(list.begin()[i]);
++    }
+ };
+ 
+ constexpr Type Void = Type::Void;
+@@ -40,10 +49,10 @@
+ constexpr Type Table = Type::Table;
+ constexpr Type AccType = Type::AccType;
+ 
+-static const std::array opcode_info{
+-#define OPCODE(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+-#define A32OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
+-#define A64OPC(name, type, ...) Meta{#name, type, {__VA_ARGS__}},
++constexpr std::array opcode_info{
++#define OPCODE(name, type, ...) Meta(type, {__VA_ARGS__}),
++#define A32OPC(name, type, ...) Meta(type, {__VA_ARGS__}),
++#define A64OPC(name, type, ...) Meta(type, {__VA_ARGS__}),
+ #include "./opcodes.inc"
+ #undef OPCODE
+ #undef A32OPC
+@@ -53,19 +62,19 @@
+ }  // namespace OpcodeInfo
+ 
+ Type GetTypeOf(Opcode op) {
+-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).type;
++    return static_cast<Type>(OpcodeInfo::opcode_info[static_cast<size_t>(op)].type);
+ }
+ 
+ size_t GetNumArgsOf(Opcode op) {
+-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.size();
++    return OpcodeInfo::opcode_info[static_cast<size_t>(op)].count;
+ }
+ 
+ Type GetArgTypeOf(Opcode op, size_t arg_index) {
+-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).arg_types.at(arg_index);
++    return static_cast<Type>(OpcodeInfo::opcode_info[static_cast<size_t>(op)].args[arg_index]);
+ }
+ 
+ std::string GetNameOf(Opcode op) {
+-    return OpcodeInfo::opcode_info.at(static_cast<size_t>(op)).name;
++    return std::to_string(static_cast<size_t>(op));
+ }
+ 
+ }  // namespace Dynarmic::IR
