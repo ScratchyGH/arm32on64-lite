@@ -127,15 +127,3 @@ index 3402b155..59f72778 100644
  };
  
  }  // namespace Dynarmic::Backend
-diff --git a/src/dynarmic/backend/x64/a32_emit_x64.h b/src/dynarmic/backend/x64/a32_emit_x64.h
-index 3706b30a..88793842 100644
---- a/src/dynarmic/backend/x64/a32_emit_x64.h
-+++ b/src/dynarmic/backend/x64/a32_emit_x64.h
-@@ -6,6 +6,7 @@
- #pragma once
- 
- #include <array>
-+#include <map>
- #include <optional>
- #include <set>
- #include <tuple>
