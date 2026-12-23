@@ -1,0 +1,365 @@
+init arm32_media_loaded
+AMediaFormat_new
+!AMediaFormat_delete
+!AMediaFormat_toString
+AMediaFormat_getInt32
+AMediaFormat_getInt64
+AMediaFormat_getFloat
+AMediaFormat_getDouble
+AMediaFormat_getSize
+AMediaFormat_getRect
+!AMediaFormat_getBuffer
+!AMediaFormat_getString
+AMediaFormat_setInt32
+AMediaFormat_setInt64
+AMediaFormat_setFloat
+AMediaFormat_setDouble
+AMediaFormat_setSize
+AMediaFormat_setRect
+AMediaFormat_setString
+AMediaFormat_setBuffer
+AMediaFormat_clear
+AMediaFormat_copy
+!AMediaCodec_createCodecByName
+!AMediaCodec_createDecoderByType
+!AMediaCodec_createEncoderByType
+!AMediaCodec_delete
+!AMediaCodec_configure
+!AMediaCodec_start
+!AMediaCodec_stop
+!AMediaCodec_flush
+!AMediaCodec_getInputBuffer
+!AMediaCodec_getOutputBuffer
+!AMediaCodec_dequeueInputBuffer
+!AMediaCodec_queueInputBuffer
+!AMediaCodec_queueSecureInputBuffer
+!AMediaCodec_dequeueOutputBuffer
+!AMediaCodec_getOutputFormat
+!AMediaCodec_releaseOutputBuffer
+!AMediaCodec_setOutputSurface
+!AMediaCodec_releaseOutputBufferAtTime
+!AMediaCodec_createInputSurface
+!AMediaCodec_createPersistentInputSurface
+!AMediaCodec_setInputSurface
+!AMediaCodec_setParameters
+!AMediaCodec_signalEndOfInputStream
+!AMediaCodec_getBufferFormat
+!AMediaCodec_getName
+!AMediaCodec_releaseName
+!AMediaCodec_setAsyncNotifyCallback
+!AMediaCodec_setOnFrameRenderedCallback
+!AMediaCodec_releaseCrypto
+!AMediaCodec_getInputFormat
+AMediaCodecActionCode_isRecoverable
+AMediaCodecActionCode_isTransient
+AMediaCodecCryptoInfo_new
+AMediaCodecCryptoInfo_delete
+AMediaCodecCryptoInfo_setPattern
+AMediaCodecCryptoInfo_getNumSubSamples
+AMediaCodecCryptoInfo_getKey
+AMediaCodecCryptoInfo_getIV
+AMediaCodecCryptoInfo_getMode
+AMediaCodecCryptoInfo_getClearBytes
+AMediaCodecCryptoInfo_getEncryptedBytes
+AMediaExtractor_new
+!AMediaExtractor_delete
+!AMediaExtractor_setDataSourceFd
+!AMediaExtractor_setDataSource
+!AMediaExtractor_setDataSourceCustom
+!AMediaExtractor_getTrackCount
+!AMediaExtractor_getTrackFormat
+!AMediaExtractor_selectTrack
+!AMediaExtractor_unselectTrack
+!AMediaExtractor_readSampleData
+!AMediaExtractor_getSampleFlags
+!AMediaExtractor_getSampleTrackIndex
+!AMediaExtractor_getSampleTime
+!AMediaExtractor_advance
+!AMediaExtractor_seekTo
+!AMediaExtractor_getPsshInfo
+!AMediaExtractor_getSampleCryptoInfo
+!AMediaExtractor_getFileFormat
+!AMediaExtractor_getSampleSize
+!AMediaExtractor_getCachedDuration
+!AMediaExtractor_getSampleFormat
+AMediaDataSource_new
+!AMediaDataSource_newUri
+AMediaDataSource_delete
+AMediaDataSource_setUserdata
+AMediaDataSource_setReadAt
+AMediaDataSource_setGetSize
+AMediaDataSource_setClose
+!AMediaDataSource_close
+AMediaDataSource_setGetAvailableSize
+!AMediaMuxer_new
+!AMediaMuxer_append
+!AMediaMuxer_delete
+!AMediaMuxer_setLocation
+!AMediaMuxer_setOrientationHint
+!AMediaMuxer_addTrack
+!AMediaMuxer_start
+!AMediaMuxer_stop
+!AMediaMuxer_writeSampleData
+!AMediaMuxer_getTrackCount
+!AMediaMuxer_getTrackFormat
+!AMediaCrypto_isCryptoSchemeSupported
+!AMediaCrypto_requiresSecureDecoderComponent
+!AMediaCrypto_new
+!AMediaCrypto_delete
+!AMediaDrm_isCryptoSchemeSupported
+!AMediaDrm_createByUUID
+!AMediaDrm_release
+!AMediaDrm_setOnEventListener
+!AMediaDrm_setOnExpirationUpdateListener
+!AMediaDrm_setOnKeysChangeListener
+!AMediaDrm_openSession
+!AMediaDrm_closeSession
+!AMediaDrm_getKeyRequest
+!AMediaDrm_getKeyRequestWithDefaultUrlAndType
+!AMediaDrm_provideKeyResponse
+!AMediaDrm_restoreKeys
+!AMediaDrm_removeKeys
+!AMediaDrm_queryKeyStatus
+!AMediaDrm_getProvisionRequest
+!AMediaDrm_provideProvisionResponse
+!AMediaDrm_getSecureStops
+!AMediaDrm_releaseSecureStops
+!AMediaDrm_getPropertyString
+!AMediaDrm_getPropertyByteArray
+!AMediaDrm_setPropertyString
+!AMediaDrm_setPropertyByteArray
+!AMediaDrm_encrypt
+!AMediaDrm_decrypt
+!AMediaDrm_sign
+!AMediaDrm_verify
+!AImageReader_new
+!AImageReader_newWithUsage
+!AImageReader_newWithDataSpace
+!AImageReader_delete
+AImageReader_getWindow
+AImageReader_getWidth
+AImageReader_getHeight
+AImageReader_getFormat
+AImageReader_getMaxImages
+!AImageReader_acquireNextImage
+!AImageReader_acquireLatestImage
+!AImageReader_acquireNextImageAsync
+!AImageReader_acquireLatestImageAsync
+!AImageReader_setImageListener
+!AImageReader_setBufferRemovedListener
+!AImage_delete
+!AImage_deleteAsync
+AImage_getWidth
+AImage_getHeight
+AImage_getFormat
+AImage_getCropRect
+AImage_getTimestamp
+AImage_getNumberOfPlanes
+!AImage_getPlanePixelStride
+!AImage_getPlaneRowStride
+!AImage_getPlaneData
+AImage_getHardwareBuffer
+AImage_getDataSpace
+!AMediaCodecStore_getSupportedMediaTypes
+!AMediaCodecStore_findNextDecoderForFormat
+!AMediaCodecStore_findNextEncoderForFormat
+!AMediaCodecStore_getCodecInfo
+AMediaCodecInfo_getCanonicalName
+AMediaCodecInfo_getKind
+AMediaCodecInfo_isVendor
+AMediaCodecInfo_getMediaCodecInfoType
+AMediaCodecInfo_getMediaType
+AMediaCodecInfo_getMaxSupportedInstances
+AMediaCodecInfo_isFeatureSupported
+AMediaCodecInfo_isFeatureRequired
+AMediaCodecInfo_isFormatSupported
+AMediaCodecInfo_getAudioCapabilities
+AMediaCodecInfo_getVideoCapabilities
+AMediaCodecInfo_getEncoderCapabilities
+ACodecAudioCapabilities_getBitrateRange
+ACodecAudioCapabilities_getSupportedSampleRates
+ACodecAudioCapabilities_getSupportedSampleRateRanges
+ACodecAudioCapabilities_getMaxInputChannelCount
+ACodecAudioCapabilities_getMinInputChannelCount
+ACodecAudioCapabilities_getInputChannelCountRanges
+ACodecAudioCapabilities_isSampleRateSupported
+ACodecPerformancePoint_create
+ACodecPerformancePoint_destroy
+ACodecPerformancePoint_coversFormat
+ACodecPerformancePoint_covers
+ACodecPerformancePoint_equals
+ACodecVideoCapabilities_getBitrateRange
+ACodecVideoCapabilities_getSupportedWidths
+ACodecVideoCapabilities_getSupportedHeights
+ACodecVideoCapabilities_getWidthAlignment
+ACodecVideoCapabilities_getHeightAlignment
+ACodecVideoCapabilities_getSupportedFrameRates
+ACodecVideoCapabilities_getSupportedWidthsFor
+ACodecVideoCapabilities_getSupportedHeightsFor
+ACodecVideoCapabilities_getSupportedFrameRatesFor
+ACodecVideoCapabilities_getAchievableFrameRatesFor
+ACodecVideoCapabilities_getNextSupportedPerformancePoint
+ACodecVideoCapabilities_areSizeAndRateSupported
+ACodecVideoCapabilities_isSizeSupported
+ACodecEncoderCapabilities_getQualityRange
+ACodecEncoderCapabilities_getComplexityRange
+ACodecEncoderCapabilities_isBitrateModeSupported
+text AMEDIACODEC_KEY_HDR10_PLUS_INFO "hdr10-plus-info"
+text AMEDIACODEC_KEY_LOW_LATENCY "low-latency"
+text AMEDIACODEC_KEY_OFFSET_TIME "time-offset-us"
+text AMEDIACODEC_KEY_REQUEST_SYNC_FRAME "request-sync"
+text AMEDIACODEC_KEY_SUSPEND "drop-input-frames"
+text AMEDIACODEC_KEY_SUSPEND_TIME "drop-start-time-us"
+text AMEDIACODEC_KEY_VIDEO_BITRATE "video-bitrate"
+text AMEDIAFORMAT_KEY_AAC_DRC_ATTENUATION_FACTOR "aac-drc-cut-level"
+text AMEDIAFORMAT_KEY_AAC_DRC_BOOST_FACTOR "aac-drc-boost-level"
+text AMEDIAFORMAT_KEY_AAC_DRC_HEAVY_COMPRESSION "aac-drc-heavy-compression"
+text AMEDIAFORMAT_KEY_AAC_DRC_TARGET_REFERENCE_LEVEL "aac-target-ref-level"
+text AMEDIAFORMAT_KEY_AAC_ENCODED_TARGET_LEVEL "aac-encoded-target-level"
+text AMEDIAFORMAT_KEY_AAC_MAX_OUTPUT_CHANNEL_COUNT "aac-max-output-channel_count"
+text AMEDIAFORMAT_KEY_AAC_PROFILE "aac-profile"
+text AMEDIAFORMAT_KEY_AAC_SBR_MODE "aac-sbr-mode"
+text AMEDIAFORMAT_KEY_ALBUM "album"
+text AMEDIAFORMAT_KEY_ALBUMART "albumart"
+text AMEDIAFORMAT_KEY_ALBUMARTIST "albumartist"
+text AMEDIAFORMAT_KEY_ALLOW_FRAME_DROP "allow-frame-drop"
+text AMEDIAFORMAT_KEY_ARTIST "artist"
+text AMEDIAFORMAT_KEY_AUDIO_PRESENTATION_INFO "audio-presentation-info"
+text AMEDIAFORMAT_KEY_AUDIO_SESSION_ID "audio-session-id"
+text AMEDIAFORMAT_KEY_AUTHOR "author"
+text AMEDIAFORMAT_KEY_BITRATE_MODE "bitrate-mode"
+text AMEDIAFORMAT_KEY_BITS_PER_SAMPLE "bits-per-sample"
+text AMEDIAFORMAT_KEY_BIT_RATE "bitrate"
+text AMEDIAFORMAT_KEY_CAPTURE_RATE "capture-rate"
+text AMEDIAFORMAT_KEY_CDTRACKNUMBER "cdtracknum"
+text AMEDIAFORMAT_KEY_CHANNEL_COUNT "channel-count"
+text AMEDIAFORMAT_KEY_CHANNEL_MASK "channel-mask"
+text AMEDIAFORMAT_KEY_COLOR_FORMAT "color-format"
+text AMEDIAFORMAT_KEY_COLOR_RANGE "color-range"
+text AMEDIAFORMAT_KEY_COLOR_STANDARD "color-standard"
+text AMEDIAFORMAT_KEY_COLOR_TRANSFER "color-transfer"
+text AMEDIAFORMAT_KEY_COMPILATION "compilation"
+text AMEDIAFORMAT_KEY_COMPLEXITY "complexity"
+text AMEDIAFORMAT_KEY_COMPOSER "composer"
+text AMEDIAFORMAT_KEY_CREATE_INPUT_SURFACE_SUSPENDED "create-input-buffers-suspended"
+text AMEDIAFORMAT_KEY_CRYPTO_DEFAULT_IV_SIZE "crypto-default-iv-size"
+text AMEDIAFORMAT_KEY_CRYPTO_ENCRYPTED_BYTE_BLOCK "crypto-encrypted-byte-block"
+text AMEDIAFORMAT_KEY_CRYPTO_ENCRYPTED_SIZES "crypto-encrypted-sizes"
+text AMEDIAFORMAT_KEY_CRYPTO_IV "crypto-iv"
+text AMEDIAFORMAT_KEY_CRYPTO_KEY "crypto-key"
+text AMEDIAFORMAT_KEY_CRYPTO_MODE "crypto-mode"
+text AMEDIAFORMAT_KEY_CRYPTO_PLAIN_SIZES "crypto-plain-sizes"
+text AMEDIAFORMAT_KEY_CRYPTO_SKIP_BYTE_BLOCK "crypto-skip-byte-block"
+text AMEDIAFORMAT_KEY_CSD "csd"
+text AMEDIAFORMAT_KEY_CSD_0 "csd-0"
+text AMEDIAFORMAT_KEY_CSD_1 "csd-1"
+text AMEDIAFORMAT_KEY_CSD_2 "csd-2"
+text AMEDIAFORMAT_KEY_CSD_AVC "csd-avc"
+text AMEDIAFORMAT_KEY_CSD_HEVC "csd-hevc"
+text AMEDIAFORMAT_KEY_D263 "d263"
+text AMEDIAFORMAT_KEY_DATE "date"
+text AMEDIAFORMAT_KEY_DISCNUMBER "discnum"
+text AMEDIAFORMAT_KEY_DISPLAY_CROP "crop"
+text AMEDIAFORMAT_KEY_DISPLAY_HEIGHT "display-height"
+text AMEDIAFORMAT_KEY_DISPLAY_WIDTH "display-width"
+text AMEDIAFORMAT_KEY_DURATION "durationUs"
+text AMEDIAFORMAT_KEY_ENCODER_DELAY "encoder-delay"
+text AMEDIAFORMAT_KEY_ENCODER_PADDING "encoder-padding"
+text AMEDIAFORMAT_KEY_ESDS "esds"
+text AMEDIAFORMAT_KEY_EXIF_OFFSET "exif-offset"
+text AMEDIAFORMAT_KEY_EXIF_SIZE "exif-size"
+text AMEDIAFORMAT_KEY_FLAC_COMPRESSION_LEVEL "flac-compression-level"
+text AMEDIAFORMAT_KEY_FRAME_COUNT "frame-count"
+text AMEDIAFORMAT_KEY_FRAME_RATE "frame-rate"
+text AMEDIAFORMAT_KEY_GENRE "genre"
+text AMEDIAFORMAT_KEY_GRID_COLUMNS "grid-cols"
+text AMEDIAFORMAT_KEY_GRID_ROWS "grid-rows"
+text AMEDIAFORMAT_KEY_HAPTIC_CHANNEL_COUNT "haptic-channel-count"
+text AMEDIAFORMAT_KEY_HDR10_PLUS_INFO "hdr10-plus-info"
+text AMEDIAFORMAT_KEY_HDR_STATIC_INFO "hdr-static-info"
+text AMEDIAFORMAT_KEY_HEIGHT "height"
+text AMEDIAFORMAT_KEY_ICC_PROFILE "icc-profile"
+text AMEDIAFORMAT_KEY_INTRA_REFRESH_PERIOD "intra-refresh-period"
+text AMEDIAFORMAT_KEY_IS_ADTS "is-adts"
+text AMEDIAFORMAT_KEY_IS_AUTOSELECT "is-autoselect"
+text AMEDIAFORMAT_KEY_IS_DEFAULT "is-default"
+text AMEDIAFORMAT_KEY_IS_FORCED_SUBTITLE "is-forced-subtitle"
+text AMEDIAFORMAT_KEY_IS_SYNC_FRAME "is-sync-frame"
+text AMEDIAFORMAT_KEY_I_FRAME_INTERVAL "i-frame-interval"
+text AMEDIAFORMAT_KEY_LANGUAGE "language"
+text AMEDIAFORMAT_KEY_LAST_SAMPLE_INDEX_IN_CHUNK "last-sample-index-in-chunk"
+text AMEDIAFORMAT_KEY_LATENCY "latency"
+text AMEDIAFORMAT_KEY_LEVEL "level"
+text AMEDIAFORMAT_KEY_LOCATION "location"
+text AMEDIAFORMAT_KEY_LOOP "loop"
+text AMEDIAFORMAT_KEY_LOW_LATENCY "low-latency"
+text AMEDIAFORMAT_KEY_LYRICIST "lyricist"
+text AMEDIAFORMAT_KEY_MANUFACTURER "manufacturer"
+text AMEDIAFORMAT_KEY_MAX_BIT_RATE "max-bitrate"
+text AMEDIAFORMAT_KEY_MAX_B_FRAMES "max-bframes"
+text AMEDIAFORMAT_KEY_MAX_FPS_TO_ENCODER "max-fps-to-encoder"
+text AMEDIAFORMAT_KEY_MAX_HEIGHT "max-height"
+text AMEDIAFORMAT_KEY_MAX_INPUT_SIZE "max-input-size"
+text AMEDIAFORMAT_KEY_MAX_PTS_GAP_TO_ENCODER "max-pts-gap-to-encoder"
+text AMEDIAFORMAT_KEY_MAX_WIDTH "max-width"
+text AMEDIAFORMAT_KEY_MIME "mime"
+text AMEDIAFORMAT_KEY_MPEG2_STREAM_HEADER "mpeg2-stream-header"
+text AMEDIAFORMAT_KEY_MPEGH_COMPATIBLE_SETS "mpegh-compatible-sets"
+text AMEDIAFORMAT_KEY_MPEGH_PROFILE_LEVEL_INDICATION "mpegh-profile-level-indication"
+text AMEDIAFORMAT_KEY_MPEGH_REFERENCE_CHANNEL_LAYOUT "mpegh-reference-channel-layout"
+text AMEDIAFORMAT_KEY_MPEG_USER_DATA "mpeg-user-data"
+text AMEDIAFORMAT_KEY_OPERATING_RATE "operating-rate"
+text AMEDIAFORMAT_KEY_PCM_BIG_ENDIAN "pcm-big-endian"
+text AMEDIAFORMAT_KEY_PCM_ENCODING "pcm-encoding"
+text AMEDIAFORMAT_KEY_PRIORITY "priority"
+text AMEDIAFORMAT_KEY_PROFILE "profile"
+text AMEDIAFORMAT_KEY_PSSH "pssh"
+text AMEDIAFORMAT_KEY_PUSH_BLANK_BUFFERS_ON_STOP "push-blank-buffers-on-shutdown"
+text AMEDIAFORMAT_KEY_REPEAT_PREVIOUS_FRAME_AFTER "repeat-previous-frame-after"
+text AMEDIAFORMAT_KEY_ROTATION "rotation-degrees"
+text AMEDIAFORMAT_KEY_SAMPLE_FILE_OFFSET "sample-file-offset"
+text AMEDIAFORMAT_KEY_SAMPLE_RATE "sample-rate"
+text AMEDIAFORMAT_KEY_SAMPLE_TIME_BEFORE_APPEND "sample-time-before-append"
+text AMEDIAFORMAT_KEY_SAR_HEIGHT "sar-height"
+text AMEDIAFORMAT_KEY_SAR_WIDTH "sar-width"
+text AMEDIAFORMAT_KEY_SEI "sei"
+text AMEDIAFORMAT_KEY_SLICE_HEIGHT "slice-height"
+text AMEDIAFORMAT_KEY_SLOW_MOTION_MARKERS "slow-motion-markers"
+text AMEDIAFORMAT_KEY_STRIDE "stride"
+text AMEDIAFORMAT_KEY_TARGET_TIME "target-time"
+text AMEDIAFORMAT_KEY_TEMPORAL_LAYERING "ts-schema"
+text AMEDIAFORMAT_KEY_TEMPORAL_LAYER_COUNT "temporal-layer-count"
+text AMEDIAFORMAT_KEY_TEMPORAL_LAYER_ID "temporal-layer-id"
+text AMEDIAFORMAT_KEY_TEXT_FORMAT_DATA "text-format-data"
+text AMEDIAFORMAT_KEY_THUMBNAIL_CSD_AV1C "thumbnail-csd-av1c"
+text AMEDIAFORMAT_KEY_THUMBNAIL_CSD_HEVC "thumbnail-csd-hevc"
+text AMEDIAFORMAT_KEY_THUMBNAIL_HEIGHT "thumbnail-height"
+text AMEDIAFORMAT_KEY_THUMBNAIL_TIME "thumbnail-time"
+text AMEDIAFORMAT_KEY_THUMBNAIL_WIDTH "thumbnail-width"
+text AMEDIAFORMAT_KEY_TILE_HEIGHT "tile-height"
+text AMEDIAFORMAT_KEY_TILE_WIDTH "tile-width"
+text AMEDIAFORMAT_KEY_TIME_US "timeUs"
+text AMEDIAFORMAT_KEY_TITLE "title"
+text AMEDIAFORMAT_KEY_TRACK_ID "track-id"
+text AMEDIAFORMAT_KEY_TRACK_INDEX "track-index"
+text AMEDIAFORMAT_KEY_VALID_SAMPLES "valid-samples"
+text AMEDIAFORMAT_KEY_WIDTH "width"
+text AMEDIAFORMAT_KEY_XMP_OFFSET "xmp-offset"
+text AMEDIAFORMAT_KEY_XMP_SIZE "xmp-size"
+text AMEDIAFORMAT_KEY_YEAR "year"
+text AMediaCodecInfo_FEATURE_AdaptivePlayback "adaptive-playback"
+text AMediaCodecInfo_FEATURE_DetachedSurface "detached-surface"
+text AMediaCodecInfo_FEATURE_DynamicColorAspects "dynamic-color-aspects"
+text AMediaCodecInfo_FEATURE_DynamicTimestamp "dynamic-timestamp"
+text AMediaCodecInfo_FEATURE_EncodingStatistics "encoding-statistics"
+text AMediaCodecInfo_FEATURE_FrameParsing "frame-parsing"
+text AMediaCodecInfo_FEATURE_HdrEditing "hdr-editing"
+text AMediaCodecInfo_FEATURE_HlgEditing "hlg-editing"
+text AMediaCodecInfo_FEATURE_IntraRefresh "intra-refresh"
+text AMediaCodecInfo_FEATURE_LowLatency "low-latency"
+text AMediaCodecInfo_FEATURE_MultipleFrames "multiple-frames"
+text AMediaCodecInfo_FEATURE_PartialFrame "partial-frame"
+text AMediaCodecInfo_FEATURE_QpBounds "qp-bounds"
+text AMediaCodecInfo_FEATURE_Roi "region-of-interest"
+text AMediaCodecInfo_FEATURE_SecurePlayback "secure-playback"
+text AMediaCodecInfo_FEATURE_TunneledPlayback "tunneled-playback"
