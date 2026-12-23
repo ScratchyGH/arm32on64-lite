@@ -69,8 +69,6 @@ bool any_mapped(gaddr addr, std::uint32_t length) const;
 int discard(gaddr addr, std::uint32_t length);
 bool host_guards = false;
 std::string maps_text() const;
-std::uint64_t mapped_bytes() const;
-std::uint64_t held_bytes() const;
 std::string code_location(gaddr addr) const;
 bool constant_code(gaddr addr, std::uint32_t length) const;
 using PageTable = std::array<std::uint8_t*, kPageCount>;
@@ -187,9 +185,6 @@ std::uint32_t do_syscall(Thread& t, std::uint32_t number);
 constexpr int kInterruptSignal = 23;
 void install_interrupt_handler();
 extern bool g_trace;
-void note_audio(std::chrono::steady_clock::time_point start);
-void note_syscall(std::uint32_t number);
-void note_signal(int sig);
 void dump_threads(Process& proc);
 void start_diagnostics(Process& proc);
 }

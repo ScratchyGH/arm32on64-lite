@@ -20,7 +20,6 @@ gaddr dlsym(gaddr handle, const std::string& name);
 std::string dlerror();
 gaddr malloc(std::uint32_t size);
 void free(gaddr p);
-static std::uint64_t own_bytes();
 gaddr strdup(const std::string& s);
 Process proc;
 struct Adoption {

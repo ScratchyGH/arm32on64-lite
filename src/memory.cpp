@@ -95,18 +95,6 @@ if (mprotect(base_ + hp * host_page_, host_page_, prot) < 0) mprotect(base_ + hp
 }
 std::fill(committed_ + first, committed_ + last, state);
 }
-std::uint64_t Memory::held_bytes() const {
-std::lock_guard<std::recursive_mutex> g(lock_);
-std::uint64_t pages = 0;
-for (std::size_t hp = 0; hp < kReserve / host_page_; ++hp) pages += committed_[hp] != kHostReleased && from_file_[hp] == kNoFile;
-return pages * host_page_;
-}
-std::uint64_t Memory::mapped_bytes() const {
-std::lock_guard<std::recursive_mutex> g(lock_);
-std::uint64_t bytes = 0;
-for (const auto& [start, v] : vmas_) bytes += end_of(v) - start;
-return bytes;
-}
 void Memory::commit(gaddr start, gaddr end) {
 std::size_t first = start / host_page_;
 std::size_t last = (std::uint64_t{end} + host_page_ - 1) / host_page_;

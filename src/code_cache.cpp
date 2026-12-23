@@ -14,9 +14,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
-#if defined(__aarch64__)
 #include <sys/auxv.h>
-#endif
 static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the cache files are written little-endian");
 namespace arm32 {
 namespace {
@@ -46,7 +44,6 @@ t[2][(v >> 40) & 0xff] ^ t[1][(v >> 48) & 0xff] ^ t[0][v >> 56];
 for (; n; --n, ++p) c = (c >> 8) ^ t[0][(c ^ *p) & 0xff];
 return c;
 }
-#if defined(__aarch64__)
 #if defined(__clang__)
 #define ARM32_TARGET_CRC __attribute__((target("crc")))
 #else
@@ -65,7 +62,6 @@ bool has_crc_instructions() {
 static const bool has = (getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
 return has;
 }
-#endif
 constexpr char kBlocksMagic[8] = {'a', '3', '2', 'o', '6', '4', 'b', 'k'};
 constexpr char kLogMagic[8] = {'a', '3', '2', 'o', '6', '4', 'l', 'g'};
 constexpr std::uint32_t kFormat = 1;
@@ -227,9 +223,7 @@ return id > 0 && id != static_cast<long>(getpid()) && kill(static_cast<pid_t>(id
 std::uint32_t crc32c(const void* data, std::size_t size, std::uint32_t crc) {
 const auto* p = static_cast<const std::uint8_t*>(data);
 crc = ~crc;
-#if defined(__aarch64__)
 if (has_crc_instructions()) return ~crc32c_hard(p, size, crc);
-#endif
 return ~crc32c_soft(p, size, crc);
 }
 struct BlockStore::Header {

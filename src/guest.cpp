@@ -198,43 +198,13 @@ return;
 t_guest_thread = nullptr;
 Thread::end(t);
 }
-namespace {
-struct OwnBlocks {
-std::mutex lock;
-std::unordered_map<gaddr, std::uint32_t> sizes;
-std::uint64_t bytes = 0;
-};
-OwnBlocks& own_blocks() {
-static OwnBlocks* const blocks = new OwnBlocks;
-return *blocks;
-}
-}
 gaddr Guest::malloc(std::uint32_t size) {
 const gaddr p = static_cast<gaddr>(current().call(api.malloc, {size}));
-if (p && g_stats) {
-OwnBlocks& own = own_blocks();
-std::lock_guard<std::mutex> l(own.lock);
-own.bytes += size;
-own.sizes[p] = size;
-}
 return p;
 }
 void Guest::free(gaddr p) {
 if (!p) return;
-if (g_stats) {
-OwnBlocks& own = own_blocks();
-std::lock_guard<std::mutex> l(own.lock);
-if (const auto it = own.sizes.find(p); it != own.sizes.end()) {
-own.bytes -= it->second;
-own.sizes.erase(it);
-}
-}
 current().call(api.free, {p});
-}
-std::uint64_t Guest::own_bytes() {
-OwnBlocks& own = own_blocks();
-std::lock_guard<std::mutex> l(own.lock);
-return own.bytes;
 }
 gaddr Guest::strdup(const std::string& s) {
 gaddr p = malloc(static_cast<std::uint32_t>(s.size() + 1));

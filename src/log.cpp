@@ -7,7 +7,6 @@
 #include <unistd.h>
 namespace arm32{
 bool g_trace=false;
-bool g_stats=false;
 void exit_now(int code){
 std::fflush(stdout);
 std::fflush(stderr);

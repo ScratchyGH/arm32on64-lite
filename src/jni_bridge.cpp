@@ -301,103 +301,89 @@ ap += 8;
 return lo | (hi << 32);
 }
 };
+struct Values {
+jvalue near_[12];
+std::unique_ptr<jvalue[]> far_;
+jvalue* v = near_;
+void size(std::size_t n) {
+if (n <= std::size(near_)) return;
+far_.reset(new jvalue[n]);
+v = far_.get();
+}
 template <class Reader>
-std::vector<jvalue> values(const std::string& params, Reader& r) {
-std::vector<jvalue> v(params.size());
+void read(const std::string& params, Reader& r) {
+size(params.size());
+jvalue* to = v;
+for (const char c : params) {
+jvalue& x = *to++;
+switch (c) {
+case 'J':
+case 'D': x.j = static_cast<jlong>(r.u64()); break;
+case 'F': x.f = static_cast<float>(as_double(r.u64())); break;
+case 'L': x.l = obj(r.u32()); break;
+case 'Z': case 'B': case 'C': case 'S': case 'I': x.j = r.u32(); break;
+default: x.l = obj(r.u32()); break;
+}
+}
+}
+void copy(const std::string& params, gaddr array) {
+size(params.size());
 for (std::size_t k = 0; k < params.size(); ++k) {
-switch (params[k]) {
-case 'Z': v[k].z = static_cast<jboolean>(r.u32()); break;
-case 'B': v[k].b = static_cast<jbyte>(r.u32()); break;
-case 'C': v[k].c = static_cast<jchar>(r.u32()); break;
-case 'S': v[k].s = static_cast<jshort>(r.u32()); break;
-case 'I': v[k].i = static_cast<jint>(r.u32()); break;
-case 'J': v[k].j = static_cast<jlong>(r.u64()); break;
-case 'F': v[k].f = static_cast<float>(as_double(r.u64())); break;
-case 'D': v[k].d = as_double(r.u64()); break;
-default: v[k].l = obj(r.u32()); break;
+std::memcpy(&v[k], mem().host(array + static_cast<gaddr>(k * 8)), 8);
+if (!std::strchr("ZBCSIJFD", params[k])) v[k].l = obj(static_cast<std::uint32_t>(v[k].i));
 }
 }
-return v;
+};
+void read_values(Values& v, unsigned form, const std::string& params, Words& w) {
+if (form == 0) return v.read(params, w);
+if (form == 2) return v.copy(params, w.u32());
+VaList va{w.u32()};
+v.read(params, va);
 }
-std::vector<jvalue> values_array(const std::string& params, gaddr array) {
-std::vector<jvalue> v(params.size());
-for (std::size_t k = 0; k < params.size(); ++k) {
-gaddr p = array + static_cast<gaddr>(k * 8);
-switch (params[k]) {
-case 'Z': v[k].z = *mem().ptr<std::uint8_t>(p); break;
-case 'B': v[k].b = *mem().ptr<std::int8_t>(p); break;
-case 'C': v[k].c = *mem().ptr<std::uint16_t>(p); break;
-case 'S': v[k].s = *mem().ptr<std::int16_t>(p); break;
-case 'I': v[k].i = *mem().ptr<std::int32_t>(p); break;
-case 'J': std::memcpy(&v[k].j, mem().host(p), 8); break;
-case 'F': std::memcpy(&v[k].f, mem().host(p), 4); break;
-case 'D': std::memcpy(&v[k].d, mem().host(p), 8); break;
-default: v[k].l = obj(word(p)); break;
+unsigned env_index(Thread& t) { return t.call_reg(7) & 0xffff; }
+template <class F>
+F env_function(JNIEnv* e, std::size_t index) { return reinterpret_cast<F>(reinterpret_cast<void* const*>(e->functions)[index]); }
+std::uint64_t narrow(char type, std::uint64_t v) {
+switch (type) {
+case 'Z': return static_cast<std::uint8_t>(v);
+case 'B': return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int8_t>(v)));
+case 'C': return static_cast<std::uint16_t>(v);
+case 'S': return static_cast<std::uint32_t>(static_cast<std::int32_t>(static_cast<std::int16_t>(v)));
+case 'I': return static_cast<std::uint32_t>(v);
+default: return v;
 }
-}
-return v;
 }
 std::atomic<jmethodID> g_base_pointer{nullptr};
 std::uint64_t base_pointer(JNIEnv* e, jobject buffer, jlong address);
-enum Kind { kVirtual, kNonvirtual, kStatic };
-enum Form { kDots, kVa, kArray };
-constexpr char kCallTypes[10] = {'L', 'Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D', 'V'};
-template <int K, int F, int T>
+constexpr char kTypes[] = "LZBCSIJFDV";
 std::uint64_t call_method(Thread& t) {
-constexpr char R = kCallTypes[T];
+const unsigned index = env_index(t);
+const bool fixed = index >= ENV_INDEX(CallStaticObjectMethod), exact = !fixed && index >= ENV_INDEX(CallNonvirtualObjectMethod);
+const unsigned place = index - static_cast<unsigned>(fixed ? ENV_INDEX(CallStaticObjectMethod) : exact ? ENV_INDEX(CallNonvirtualObjectMethod) : ENV_INDEX(CallObjectMethod));
+const unsigned form = place % 3, entry = index + 2 - form;
+const char type = kTypes[place / 3];
 Words w{t};
 w.u32();
 jobject target = obj(w.u32());
-jclass cls = K == kNonvirtual ? static_cast<jclass>(obj(w.u32())) : nullptr;
+jobject cls = exact ? obj(w.u32()) : nullptr;
 const Method* m = method(w.u32());
 if (!m) return 0;
 jmethodID id = m->id;
-const std::string& params = m->params;
-std::vector<jvalue> v;
-if constexpr (F == kDots) {
-v = values(params, w);
-} else if constexpr (F == kVa) {
-VaList va{w.u32()};
-v = values(params, va);
-} else {
-v = values_array(params, w.u32());
-}
+Values values;
+read_values(values, form, m->params, w);
 JNIEnv* e = env();
-#define ARM32_CALL(Type)                                                                        \
-(K == kStatic       ? e->CallStatic##Type##MethodA(static_cast<jclass>(target), id, v.data()) \
-: K == kNonvirtual ? e->CallNonvirtual##Type##MethodA(target, cls, id, v.data())          \
-: e->Call##Type##MethodA(target, id, v.data()))
-if constexpr (R == 'V') {
-ARM32_CALL(Void);
-return 0;
-} else if constexpr (R == 'L') {
-return local(ARM32_CALL(Object));
-} else if constexpr (R == 'Z') {
-return ARM32_CALL(Boolean);
-} else if constexpr (R == 'B') {
-return static_cast<std::uint32_t>(static_cast<std::int32_t>(ARM32_CALL(Byte)));
-} else if constexpr (R == 'C') {
-return ARM32_CALL(Char);
-} else if constexpr (R == 'S') {
-return static_cast<std::uint32_t>(static_cast<std::int32_t>(ARM32_CALL(Short)));
-} else if constexpr (R == 'I') {
-return static_cast<std::uint32_t>(ARM32_CALL(Int));
-} else if constexpr (R == 'J') {
-const jlong result = ARM32_CALL(Long);
-if (K == kStatic && id == g_base_pointer.load(std::memory_order_relaxed)) return base_pointer(e, v[0].l, result);
-return static_cast<std::uint64_t>(result);
-} else if constexpr (R == 'F') {
-return float_bits(ARM32_CALL(Float));
-} else {
-return double_bits(ARM32_CALL(Double));
+const auto call = [&]<class R>(R*) {
+if (exact) return env_function<R (*)(JNIEnv*, jobject, jobject, jmethodID, const jvalue*)>(e, entry)(e, target, cls, id, values.v);
+return env_function<R (*)(JNIEnv*, jobject, jmethodID, const jvalue*)>(e, entry)(e, target, id, values.v);
+};
+if (type == 'F') return float_bits(call(static_cast<float*>(nullptr)));
+if (type == 'D') return double_bits(call(static_cast<double*>(nullptr)));
+const std::uint64_t r = call(static_cast<std::uint64_t*>(nullptr));
+if (type == 'V') return 0;
+if (type == 'L') return local(reinterpret_cast<jobject>(r));
+if (type == 'J' && fixed && id == g_base_pointer.load(std::memory_order_relaxed)) return base_pointer(e, values.v[0].l, static_cast<jlong>(r));
+return narrow(type, r);
 }
-#undef ARM32_CALL
-}
-template <int K, int F, std::size_t... T>
-void register_calls(std::size_t base, std::index_sequence<T...>) {
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(base + T * 3 + F), &call_method<K, F, static_cast<int>(T)>)), ...);
-}
-template <int F>
 std::uint64_t new_object(Thread& t) {
 Words w{t};
 w.u32();
@@ -405,101 +391,61 @@ auto cls = static_cast<jclass>(obj(w.u32()));
 const Method* m = method(w.u32());
 if (!m) return 0;
 jmethodID id = m->id;
-const std::string& params = m->params;
-std::vector<jvalue> v;
-if constexpr (F == kDots) {
-v = values(params, w);
-} else if constexpr (F == kVa) {
-VaList va{w.u32()};
-v = values(params, va);
-} else {
-v = values_array(params, w.u32());
+Values values;
+read_values(values, env_index(t) - static_cast<unsigned>(ENV_INDEX(NewObject)), m->params, w);
+return local(env()->NewObjectA(cls, id, values.v));
 }
-return local(env()->NewObjectA(cls, id, v.data()));
-}
-constexpr char kFieldTypes[9] = {'L', 'Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D'};
-template <bool Static, int T>
 std::uint64_t get_field(Thread& t) {
-constexpr char R = kFieldTypes[T];
+const unsigned index = env_index(t);
+const bool fixed = index >= ENV_INDEX(GetStaticObjectField);
+const char type = kTypes[index - (fixed ? ENV_INDEX(GetStaticObjectField) : ENV_INDEX(GetObjectField))];
 Words w{t};
 w.u32();
 jobject o = obj(w.u32());
 jfieldID f = field(w.u32());
 JNIEnv* e = env();
-#define ARM32_GET(Type) (Static ? e->GetStatic##Type##Field(static_cast<jclass>(o), f) : e->Get##Type##Field(o, f))
-if constexpr (R == 'L') return local(ARM32_GET(Object));
-else if constexpr (R == 'Z') return ARM32_GET(Boolean);
-else if constexpr (R == 'B') return static_cast<std::uint32_t>(static_cast<std::int32_t>(ARM32_GET(Byte)));
-else if constexpr (R == 'C') return ARM32_GET(Char);
-else if constexpr (R == 'S') return static_cast<std::uint32_t>(static_cast<std::int32_t>(ARM32_GET(Short)));
-else if constexpr (R == 'I') return static_cast<std::uint32_t>(ARM32_GET(Int));
-else if constexpr (R == 'J') return static_cast<std::uint64_t>(ARM32_GET(Long));
-else if constexpr (R == 'F') return float_bits(ARM32_GET(Float));
-else return double_bits(ARM32_GET(Double));
-#undef ARM32_GET
+if (type == 'F') return float_bits(env_function<float (*)(JNIEnv*, jobject, jfieldID)>(e, index)(e, o, f));
+if (type == 'D') return double_bits(env_function<double (*)(JNIEnv*, jobject, jfieldID)>(e, index)(e, o, f));
+const std::uint64_t r = env_function<std::uint64_t (*)(JNIEnv*, jobject, jfieldID)>(e, index)(e, o, f);
+return type == 'L' ? local(reinterpret_cast<jobject>(r)) : narrow(type, r);
 }
-template <bool Static, int T>
 std::uint64_t set_field(Thread& t) {
-constexpr char R = kFieldTypes[T];
+const unsigned index = env_index(t);
+const bool fixed = index >= ENV_INDEX(SetStaticObjectField);
+const char type = kTypes[index - (fixed ? ENV_INDEX(SetStaticObjectField) : ENV_INDEX(SetObjectField))];
 Words w{t};
 w.u32();
 jobject o = obj(w.u32());
 jfieldID f = field(w.u32());
 JNIEnv* e = env();
-#define ARM32_SET(Type, value) \
-(Static ? e->SetStatic##Type##Field(static_cast<jclass>(o), f, value) : e->Set##Type##Field(o, f, value))
-if constexpr (R == 'L') ARM32_SET(Object, obj(w.u32()));
-else if constexpr (R == 'Z') ARM32_SET(Boolean, static_cast<jboolean>(w.u32()));
-else if constexpr (R == 'B') ARM32_SET(Byte, static_cast<jbyte>(w.u32()));
-else if constexpr (R == 'C') ARM32_SET(Char, static_cast<jchar>(w.u32()));
-else if constexpr (R == 'S') ARM32_SET(Short, static_cast<jshort>(w.u32()));
-else if constexpr (R == 'I') ARM32_SET(Int, static_cast<jint>(w.u32()));
-else if constexpr (R == 'J') ARM32_SET(Long, static_cast<jlong>(w.u64()));
-else if constexpr (R == 'F') ARM32_SET(Float, as_float(w.u32()));
-else ARM32_SET(Double, as_double(w.u64()));
-#undef ARM32_SET
+if (type == 'F') env_function<void (*)(JNIEnv*, jobject, jfieldID, float)>(e, index)(e, o, f, as_float(w.u32()));
+else if (type == 'D') env_function<void (*)(JNIEnv*, jobject, jfieldID, double)>(e, index)(e, o, f, as_double(w.u64()));
+else {
+const std::uint64_t v = type == 'J' ? w.u64() : type == 'L' ? reinterpret_cast<std::uintptr_t>(obj(w.u32())) : narrow(type, w.u32());
+env_function<void (*)(JNIEnv*, jobject, jfieldID, std::uint64_t)>(e, index)(e, o, f, v);
+}
 return 0;
 }
-template <bool Static, std::size_t... T>
-void register_fields(std::size_t get_base, std::size_t set_base, std::index_sequence<T...>) {
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(get_base + T), &get_field<Static, static_cast<int>(T)>)), ...);
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(set_base + T), &set_field<Static, static_cast<int>(T)>)), ...);
+void register_range(std::size_t first, std::size_t count, HostFn fn) {
+for (std::size_t i = 0; i < count; ++i) register_host_fn(kEnvBase + static_cast<std::uint32_t>(first + i), fn);
 }
-constexpr char kArrayTypes[8] = {'Z', 'B', 'C', 'S', 'I', 'J', 'F', 'D'};
+constexpr char kArrayTypes[] = "ZBCSIJFD";
 constexpr std::size_t element_size(char c) {
 return (c == 'Z' || c == 'B') ? 1 : (c == 'C' || c == 'S') ? 2 : (c == 'I' || c == 'F') ? 4 : 8;
 }
-#define ARM32_BY_TYPE(c, MACRO)        \
-switch (c) {                       \
-case 'Z': MACRO(Boolean, jboolean) \
-case 'B': MACRO(Byte, jbyte)       \
-case 'C': MACRO(Char, jchar)       \
-case 'S': MACRO(Short, jshort)     \
-case 'I': MACRO(Int, jint)         \
-case 'J': MACRO(Long, jlong)       \
-case 'F': MACRO(Float, jfloat)     \
-default: MACRO(Double, jdouble)    \
-}
-template <int T>
+std::size_t type_place(char c) { return static_cast<std::size_t>(std::strchr(kArrayTypes, c) - kArrayTypes); }
 std::uint64_t new_array(Thread& t) {
 Words w{t};
 w.u32();
-auto n = static_cast<jsize>(w.u32());
 JNIEnv* e = env();
-#define ARM32_NEW(Type, ctype) return local(e->New##Type##Array(n));
-ARM32_BY_TYPE(kArrayTypes[T], ARM32_NEW)
-#undef ARM32_NEW
+return local(env_function<jobject (*)(JNIEnv*, jsize)>(e, env_index(t))(e, static_cast<jsize>(w.u32())));
 }
 void region(JNIEnv* e, char c, jarray a, jsize start, jsize n, void* buf, bool set) {
-#define ARM32_REGION(Type, ctype)                                                                  \
-if (set) e->Set##Type##ArrayRegion(static_cast<ctype##Array>(a), start, n, static_cast<ctype*>(buf)); \
-else e->Get##Type##ArrayRegion(static_cast<ctype##Array>(a), start, n, static_cast<ctype*>(buf));     \
-return;
-ARM32_BY_TYPE(c, ARM32_REGION)
-#undef ARM32_REGION
+const std::size_t first = set ? ENV_INDEX(SetBooleanArrayRegion) : ENV_INDEX(GetBooleanArrayRegion);
+env_function<void (*)(JNIEnv*, jarray, jsize, jsize, void*)>(e, first + type_place(c))(e, a, start, n, buf);
 }
-template <int T>
 std::uint64_t get_elements(Thread& t) {
+const char type = kArrayTypes[env_index(t) - ENV_INDEX(GetBooleanArrayElements)];
 Words w{t};
 w.u32();
 auto a = static_cast<jarray>(obj(w.u32()));
@@ -507,43 +453,36 @@ gaddr is_copy = w.u32();
 JNIEnv* e = env();
 if (!a) return 0;
 jsize n = e->GetArrayLength(a);
-std::size_t bytes = static_cast<std::size_t>(n) * element_size(kArrayTypes[T]);
+std::size_t bytes = static_cast<std::size_t>(n) * element_size(type);
 gaddr g = Guest::get().malloc(static_cast<std::uint32_t>(bytes ? bytes : 1));
 if (!g) return 0;
-region(e, kArrayTypes[T], a, 0, n, mem().host(g), false);
+region(e, type, a, 0, n, mem().host(g), false);
 if (is_copy) *mem().host(is_copy) = JNI_TRUE;
 return g;
 }
-template <int T>
 std::uint64_t release_elements(Thread& t) {
+const char type = kArrayTypes[env_index(t) - ENV_INDEX(ReleaseBooleanArrayElements)];
 Words w{t};
 w.u32();
 auto a = static_cast<jarray>(obj(w.u32()));
 gaddr g = w.u32();
 auto mode = static_cast<jint>(w.u32());
 JNIEnv* e = env();
-if (a && g && mode != JNI_ABORT) region(e, kArrayTypes[T], a, 0, e->GetArrayLength(a), mem().host(g), true);
+if (a && g && mode != JNI_ABORT) region(e, type, a, 0, e->GetArrayLength(a), mem().host(g), true);
 if (mode != JNI_COMMIT) Guest::get().free(g);
 return 0;
 }
-template <int T, bool Set>
 std::uint64_t array_region(Thread& t) {
+const unsigned index = env_index(t);
+const bool set = index >= ENV_INDEX(SetBooleanArrayRegion);
 Words w{t};
 w.u32();
 auto a = static_cast<jarray>(obj(w.u32()));
 auto start = static_cast<jsize>(w.u32());
 auto n = static_cast<jsize>(w.u32());
 gaddr buf = w.u32();
-region(env(), kArrayTypes[T], a, start, n, mem().host(buf), Set);
+region(env(), kArrayTypes[index - (set ? ENV_INDEX(SetBooleanArrayRegion) : ENV_INDEX(GetBooleanArrayRegion))], a, start, n, mem().host(buf), set);
 return 0;
-}
-template <std::size_t... T>
-void register_arrays(std::index_sequence<T...>) {
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(ENV_INDEX(NewBooleanArray) + T), &new_array<static_cast<int>(T)>)), ...);
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(ENV_INDEX(GetBooleanArrayElements) + T), &get_elements<static_cast<int>(T)>)), ...);
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(ENV_INDEX(ReleaseBooleanArrayElements) + T), &release_elements<static_cast<int>(T)>)), ...);
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(ENV_INDEX(GetBooleanArrayRegion) + T), &array_region<static_cast<int>(T), false>)), ...);
-((register_host_fn(kEnvBase + static_cast<std::uint32_t>(ENV_INDEX(SetBooleanArrayRegion) + T), &array_region<static_cast<int>(T), true>)), ...);
 }
 struct Critical {
 jobject array;
@@ -675,15 +614,8 @@ std::atomic<bool> called{false};
 bool audio = false;
 bool focus = false;
 };
-#if defined(__aarch64__)
 constexpr int kHostIntRegs = 8, kHostFpRegs = 8;
 constexpr bool kPositional = false;
-#elif defined(__x86_64__)
-constexpr int kHostIntRegs = 6, kHostFpRegs = 8;
-constexpr bool kPositional = false;
-#else
-#error "unsupported host architecture"
-#endif
 struct SavedRegs {
 std::uint64_t gpr[kHostIntRegs];
 std::uint64_t fpr[kHostFpRegs];
@@ -696,7 +628,6 @@ extern "C" void arm32_jni_entry();
 void write_stub(std::uint8_t* at, NativeMethod* m) {
 auto ctx = reinterpret_cast<std::uint64_t>(m);
 auto entry = reinterpret_cast<std::uint64_t>(&arm32_jni_entry);
-#if defined(__aarch64__)
 const std::uint32_t code[4] = {
 0x58000090,
 0x580000b1,
@@ -706,17 +637,6 @@ const std::uint32_t code[4] = {
 std::memcpy(at, code, sizeof code);
 std::memcpy(at + 16, &ctx, 8);
 std::memcpy(at + 24, &entry, 8);
-#else
-at[0] = 0x49;
-at[1] = 0xba;
-std::memcpy(at + 2, &ctx, 8);
-at[10] = 0x49;
-at[11] = 0xbb;
-std::memcpy(at + 12, &entry, 8);
-at[20] = 0x41;
-at[21] = 0xff;
-at[22] = 0xe3;
-#endif
 }
 struct GuestNative {
 std::string name, sig;
@@ -1384,7 +1304,6 @@ if (jclass c = e->FindClass("java/lang/OutOfMemoryError")) e->ThrowNew(c, "arm32
 return DispatchResult{0, 0};
 }
 Thread& t = *tp;
-++t.n_native_calls;
 if (m->focus) g_unity_focus.store(r->gpr[2] & 1, std::memory_order_relaxed);
 const std::size_t frames_at_entry = t_locals.frames.size();
 push_frame();
@@ -1437,10 +1356,7 @@ break;
 }
 }
 }
-const bool timed = m->audio && g_stats;
-const auto mix_start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 std::uint64_t v = t.call(m->fn, words.data(), words.size());
-if (timed) note_audio(mix_start);
 DispatchResult res{0, 0};
 switch (m->ret) {
 case 'V': break;
@@ -1583,21 +1499,24 @@ reg(ENV_INDEX(GetMethodID), &get_method_id<false>);
 reg(ENV_INDEX(GetStaticMethodID), &get_method_id<true>);
 reg(ENV_INDEX(GetFieldID), &get_field_id<false>);
 reg(ENV_INDEX(GetStaticFieldID), &get_field_id<true>);
-reg(ENV_INDEX(NewObject), &new_object<kDots>);
-reg(ENV_INDEX(NewObjectV), &new_object<kVa>);
-reg(ENV_INDEX(NewObjectA), &new_object<kArray>);
-register_calls<kVirtual, kDots>(ENV_INDEX(CallObjectMethod), std::make_index_sequence<10>{});
-register_calls<kVirtual, kVa>(ENV_INDEX(CallObjectMethod), std::make_index_sequence<10>{});
-register_calls<kVirtual, kArray>(ENV_INDEX(CallObjectMethod), std::make_index_sequence<10>{});
-register_calls<kNonvirtual, kDots>(ENV_INDEX(CallNonvirtualObjectMethod), std::make_index_sequence<10>{});
-register_calls<kNonvirtual, kVa>(ENV_INDEX(CallNonvirtualObjectMethod), std::make_index_sequence<10>{});
-register_calls<kNonvirtual, kArray>(ENV_INDEX(CallNonvirtualObjectMethod), std::make_index_sequence<10>{});
-register_calls<kStatic, kDots>(ENV_INDEX(CallStaticObjectMethod), std::make_index_sequence<10>{});
-register_calls<kStatic, kVa>(ENV_INDEX(CallStaticObjectMethod), std::make_index_sequence<10>{});
-register_calls<kStatic, kArray>(ENV_INDEX(CallStaticObjectMethod), std::make_index_sequence<10>{});
-register_fields<false>(ENV_INDEX(GetObjectField), ENV_INDEX(SetObjectField), std::make_index_sequence<9>{});
-register_fields<true>(ENV_INDEX(GetStaticObjectField), ENV_INDEX(SetStaticObjectField), std::make_index_sequence<9>{});
-register_arrays(std::make_index_sequence<8>{});
+register_range(ENV_INDEX(NewObject), 3, &new_object);
+register_range(ENV_INDEX(CallObjectMethod), 30, &call_method);
+register_range(ENV_INDEX(CallNonvirtualObjectMethod), 30, &call_method);
+register_range(ENV_INDEX(CallStaticObjectMethod), 30, &call_method);
+register_range(ENV_INDEX(GetObjectField), 9, &get_field);
+register_range(ENV_INDEX(SetObjectField), 9, &set_field);
+register_range(ENV_INDEX(GetStaticObjectField), 9, &get_field);
+register_range(ENV_INDEX(SetStaticObjectField), 9, &set_field);
+register_range(ENV_INDEX(NewBooleanArray), 8, &new_array);
+register_range(ENV_INDEX(GetBooleanArrayElements), 8, &get_elements);
+register_range(ENV_INDEX(ReleaseBooleanArrayElements), 8, &release_elements);
+register_range(ENV_INDEX(GetBooleanArrayRegion), 8, &array_region);
+register_range(ENV_INDEX(SetBooleanArrayRegion), 8, &array_region);
+static_assert(ENV_INDEX(CallObjectMethod) + 30 == ENV_INDEX(CallNonvirtualObjectMethod) && ENV_INDEX(CallNonvirtualObjectMethod) + 30 == ENV_INDEX(GetFieldID));
+static_assert(ENV_INDEX(CallStaticObjectMethod) + 30 == ENV_INDEX(GetStaticFieldID) && ENV_INDEX(CallObjectMethodA) == ENV_INDEX(CallObjectMethod) + 2);
+static_assert(ENV_INDEX(CallVoidMethod) == ENV_INDEX(CallObjectMethod) + 27 && ENV_INDEX(GetDoubleField) == ENV_INDEX(GetObjectField) + 8 && ENV_INDEX(SetStaticDoubleField) == ENV_INDEX(SetStaticObjectField) + 8);
+static_assert(ENV_INDEX(NewObjectA) == ENV_INDEX(NewObject) + 2 && ENV_INDEX(SetDoubleArrayRegion) == ENV_INDEX(GetBooleanArrayRegion) + 15 && ENV_INDEX(NewDoubleArray) == ENV_INDEX(NewBooleanArray) + 7);
+static_assert(ENV_INDEX(GetDoubleArrayElements) == ENV_INDEX(GetBooleanArrayElements) + 7 && ENV_INDEX(ReleaseDoubleArrayElements) == ENV_INDEX(ReleaseBooleanArrayElements) + 7);
 static_assert(ENV_INDEX(CallVoidMethodA) == ENV_INDEX(CallObjectMethod) + 29);
 static_assert(ENV_INDEX(CallStaticVoidMethodA) == ENV_INDEX(CallStaticObjectMethod) + 29);
 static_assert(ENV_INDEX(SetDoubleField) == ENV_INDEX(SetObjectField) + 8);

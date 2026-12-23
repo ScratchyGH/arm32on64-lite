@@ -57,10 +57,8 @@ if (!s->input) std::memset(data, 0, size);
 return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 if (s->input) std::memcpy(gmem().host(s->buffer), data, size);
-const auto start = g_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 const auto result = static_cast<aaudio_data_callback_result_t>(
 t->call(s->cb.data_fn, {s->handle, s->cb.data_context, s->buffer, static_cast<std::uint32_t>(frames)}));
-if (g_stats) note_audio(start);
 if (!s->input) std::memcpy(data, gmem().host(s->buffer), size);
 return result;
 }

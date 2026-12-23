@@ -178,9 +178,7 @@ void bq_callback(SLAndroidSimpleBufferQueueItf, void* context) {
 auto* cb = static_cast<Callback*>(context);
 Thread* t = Guest::get().try_current();
 if (!t) return;
-const auto start = g_stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 t->call(cb->fn, {cb->proxy, cb->context});
-if (g_stats) note_audio(start);
 }
 template <class Itf>
 void event_callback(Itf, void* context, SLuint32 event) {

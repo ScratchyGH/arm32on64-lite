@@ -1,4 +1,5 @@
 #include "vk_bridge.h"
+#include <algorithm>
 #include <dlfcn.h>
 #include <atomic>
 #include <mutex>
@@ -54,10 +55,6 @@ gmem().unmap(start,((m.base+m.length+0xfff)&~0xfffu)-start);
 m.length=0;
 m.at=m.base=0;
 }
-bool hidden(const char* name){
-for(auto* h=kVkHidden;*h;h++)if(!std::strcmp(*h,name))return true;
-return false;
-}
 template<class F>std::uint64_t extensions(F query,std::uint32_t count_at,std::uint32_t list_at){
 std::uint32_t n=0;
 VkResult r=query(&n,nullptr);
@@ -66,7 +63,7 @@ std::vector<VkExtensionProperties> all(n);
 r=query(&n,all.data());
 if(r<0)return code(r);
 all.resize(n);
-all.erase(std::remove_if(all.begin(),all.end(),[](auto& e){return hidden(e.extensionName);}),all.end());
+all.erase(std::remove_if(all.begin(),all.end(),[](auto& e){return vk_hidden(e.extensionName);}),all.end());
 auto* count=gmem().ptr<std::uint32_t>(count_at);
 if(!list_at){*count=static_cast<std::uint32_t>(all.size());return 0;}
 const std::uint32_t fit=std::min<std::uint32_t>(*count,static_cast<std::uint32_t>(all.size()));
@@ -113,17 +110,15 @@ return g_instance?get(g_instance,name):nullptr;
 std::uint32_t vk_handle(const void* object){
 if(!object)return 0;
 std::lock_guard<std::mutex> l(g_objects_lock);
-auto [i,fresh]=g_numbers.try_emplace(object,0);
-if(fresh){
+if(auto i=g_numbers.find(object);i!=g_numbers.end())return 0x50000000u|i->second;
 if(g_next>=g_objects.size())g_next=1;
 if(void* old=g_objects[g_next].exchange(const_cast<void*>(object)))g_numbers.erase(old);
-g_numbers[object]=g_next++;
-}
-return 0x50000000u|g_numbers[object];
+g_numbers.emplace(object,g_next);
+return 0x50000000u|g_next++;
 }
 void* vk_object(std::uint32_t h){return (h>>16)==0x5000?g_objects[h&0xffff].load(std::memory_order_acquire):nullptr;}
 std::uint64_t vk_vkCreateInstance(Thread& t){
-const std::uint64_t r=plain_vkCreateInstance(t);
+const std::uint64_t r=vk_call(t);
 if(!static_cast<std::uint32_t>(r))g_instance=static_cast<VkInstance>(vk_object(*gmem().ptr<std::uint32_t>(t.arg(2))));
 return r;
 }
@@ -142,7 +137,7 @@ return extensions([&](std::uint32_t* n,VkExtensionProperties* p){return host<PFN
 }
 std::uint64_t vk_vkAllocateMemory(Thread& t){
 const std::uint64_t size=*gmem().ptr<std::uint64_t>(t.arg(1)+8);
-const std::uint64_t r=plain_vkAllocateMemory(t);
+const std::uint64_t r=vk_call(t);
 if(!static_cast<std::uint32_t>(r)){
 std::lock_guard<std::mutex> l(g_memory_lock);
 g_memory[*gmem().ptr<std::uint64_t>(t.arg(3))]=Block{size};
@@ -156,11 +151,11 @@ hide(reinterpret_cast<VkDeviceMemory>(memory));
 std::lock_guard<std::mutex> l(g_memory_lock);
 g_memory.erase(memory);
 }
-return plain_vkFreeMemory(t);
+return vk_call(t);
 }
 std::uint64_t vk_vkUnmapMemory(Thread& t){
 hide(reinterpret_cast<VkDeviceMemory>(t.arg(2)|std::uint64_t{t.arg(3)}<<32));
-return plain_vkUnmapMemory(t);
+return vk_call(t);
 }
 void vk_register(){
 if(!library())return;

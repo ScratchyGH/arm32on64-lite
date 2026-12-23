@@ -45,6 +45,5 @@ return v=="on"||v=="1"?true:v=="off"||v=="0"?false:fallback;
 }
 void settings_load(){
 g_trace=setting_on("trace",false);
-g_stats=setting_on("stats",false);
 }
 }

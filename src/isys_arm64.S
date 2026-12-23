@@ -1,5 +1,6 @@
 .text
 .global arm32_isys, arm32_isys_begin, arm32_isys_end, arm32_isys_cancel
+.hidden arm32_isys, arm32_isys_begin, arm32_isys_end, arm32_isys_cancel
 .type arm32_isys, %function
 .balign 16
 arm32_isys:

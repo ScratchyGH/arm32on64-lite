@@ -16,7 +16,6 @@
 #include <memory>
 #include <mutex>
 #include <set>
-#include <sstream>
 #include <vector>
 namespace arm32 {
 void* media_proc(const char* name) {
@@ -1357,9 +1356,11 @@ bool written;
 std::uint64_t offset;
 };
 std::vector<Mapping> mappings_of(const std::string& suffix) {
-std::istringstream lines(gmem().maps_text());
+const std::string text = gmem().maps_text();
 std::vector<Mapping> found;
-for (std::string line; std::getline(lines, line);) {
+for (std::size_t start = 0, end; start < text.size(); start = end + 1) {
+end = std::min(text.find('\n', start), text.size());
+const std::string line = text.substr(start, end - start);
 unsigned from = 0, to = 0;
 unsigned long long offset = 0;
 char perms[8] = {};

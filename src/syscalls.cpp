@@ -41,9 +41,7 @@
 #include <sys/syscall.h>
 #include <sys/sysinfo.h>
 #include <sys/sysmacros.h>
-#ifdef __ANDROID__
 #include <sys/system_properties.h>
-#endif
 #include <sys/time.h>
 #include <sys/timerfd.h>
 #include <sys/times.h>
@@ -606,32 +604,6 @@ link = cur + (c < 0 ? kBtLeft : kBtRight);
 }
 std::vector<std::uint8_t> data_;
 };
-#ifndef __ANDROID__
-std::string host_time_zone() {
-auto zone_of = [](std::string s) {
-if (!s.empty() && s[0] == ':') s.erase(0, 1);
-std::size_t at = s.rfind("zoneinfo/");
-if (at != std::string::npos) s.erase(0, at + 9);
-s.erase(std::find_if(s.begin(), s.end(), [](char c) { return c == '\n' || c == '\r' || c == ' ' || c == '\t'; }), s.end());
-return s;
-};
-if (const char* tz = std::getenv("TZ"); tz && *tz) return zone_of(tz);
-int fd = open("/etc/timezone", O_RDONLY | O_CLOEXEC);
-if (fd >= 0) {
-char line[128];
-ssize_t n = read(fd, line, sizeof line);
-close(fd);
-if (n > 0) {
-std::string zone = zone_of(std::string(line, static_cast<std::size_t>(n)));
-if (!zone.empty()) return zone;
-}
-}
-char link[PATH_MAX];
-ssize_t n = readlink("/etc/localtime", link, sizeof link);
-if (n > 0) return zone_of(std::string(link, static_cast<std::size_t>(n)));
-return "";
-}
-#endif
 struct Properties {
 int fd = -1;
 dev_t dev = 0;
@@ -653,24 +625,10 @@ static const char* const kHost[] = {
 "ro.debuggable", "ro.secure", "persist.sys.timezone", "persist.sys.locale", "dalvik.vm.heapsize",
 "dalvik.vm.heapgrowthlimit", "gsm.sim.operator.iso-country", "gsm.operator.iso-country",
 };
-#ifdef __ANDROID__
 for (const char* key : kHost) {
 char value[PROP_VALUE_MAX] = "";
 if (__system_property_get(key, value) > 0) area.add(key, value);
 }
-#else
-(void)kHost;
-static const char* const kLinuxHost[][2] = {
-{"ro.build.version.sdk", "28"}, {"ro.build.version.release", "9"}, {"ro.build.version.codename", "REL"},
-{"ro.build.type", "user"}, {"ro.build.tags", "release-keys"}, {"ro.product.model", "generic"},
-{"ro.product.brand", "generic"}, {"ro.product.manufacturer", "generic"}, {"ro.product.name", "generic"},
-{"ro.product.device", "generic"}, {"ro.hardware", "generic"}, {"ro.opengles.version", "196610"},
-{"ro.sf.lcd_density", "320"}, {"ro.debuggable", "0"}, {"ro.secure", "1"}, {"ro.kernel.qemu", "0"},
-{"dalvik.vm.heapsize", "512m"},
-};
-for (const auto& kv : kLinuxHost) area.add(kv[0], kv[1]);
-if (std::string zone = host_time_zone(); !zone.empty() && zone.size() < 92) area.add("persist.sys.timezone", zone);
-#endif
 Properties p;
 std::vector<std::uint8_t> bytes = area.file();
 int fd = static_cast<int>(syscall(__NR_memfd_create, "arm32-properties", 3u  ));
@@ -790,18 +748,10 @@ void install_interrupt_handler() {
 struct sigaction sa {};
 sa.sa_sigaction = [](int, siginfo_t*, void* context) {
 auto* uc = static_cast<ucontext_t*>(context);
-#if defined(__aarch64__)
 auto& pc = uc->uc_mcontext.pc;
-#else
-auto& pc = uc->uc_mcontext.gregs[REG_RIP];
-#endif
 auto at = static_cast<std::uintptr_t>(pc);
 if (at < reinterpret_cast<std::uintptr_t>(arm32_isys_begin) || at >= reinterpret_cast<std::uintptr_t>(arm32_isys_end)) return;
-#if defined(__aarch64__)
 const auto* gate = reinterpret_cast<const IsysGate*>(uc->uc_mcontext.regs[6]);
-#else
-const auto* gate = *reinterpret_cast<const IsysGate* const*>(static_cast<std::uintptr_t>(uc->uc_mcontext.gregs[REG_RSP]) + 8);
-#endif
 if (!(gate->pending->load() & ~gate->blocked)) return;
 pc = static_cast<std::remove_reference_t<decltype(pc)>>(reinterpret_cast<std::uintptr_t>(arm32_isys_cancel));
 };
@@ -847,7 +797,6 @@ target->from_timer.fetch_or(1ull << (sig - 1));
 target->from_thread.fetch_or(1ull << (sig - 1));
 }
 target->pending.fetch_or(1ull << (sig - 1));
-if (g_stats) note_signal(sig);
 if (g_trace) log("trace: %d sends %d to %d (mask %#llx)", static_cast<int>(gettid()), sig, target->tid, static_cast<unsigned long long>(target->sigmask));
 target->halt();
 {
@@ -872,7 +821,6 @@ if (it != threads.end()) it->second->from_timer.fetch_and(~bit);
 }
 constexpr const char* kGuestTzdata = "/system/usr/share/zoneinfo/tzdata";
 static std::string tzdata_file(const Process& p) {
-#ifdef __ANDROID__
 (void)p;
 static const std::string file = [] {
 for (const char* f : {"/apex/com.android.tzdata/etc/tz/tzdata", "/apex/com.android.runtime/etc/tz/tzdata"})
@@ -880,9 +828,6 @@ if (access(f, R_OK) == 0) return std::string(f);
 return std::string(kGuestTzdata);
 }();
 return file;
-#else
-return p.sysroot + "/usr/share/zoneinfo/tzdata";
-#endif
 }
 static const std::string& made_tzdata(const Process& p) {
 static const std::string made = [&] {
@@ -939,24 +884,6 @@ std::memcpy(moved.sun_path, host.c_str(), host.size() + 1);
 len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + host.size() + 1);
 return reinterpret_cast<const sockaddr*>(&moved);
 }
-void note_connect(const sockaddr* a, std::uint32_t len, int error) {
-if (!a || len < sizeof(sa_family_t)) return;
-char where[128] = "";
-if (a->sa_family == AF_UNIX) {
-const auto* u = reinterpret_cast<const sockaddr_un*>(a);
-std::snprintf(where, sizeof where, "unix %s%.100s", u->sun_path[0] ? "" : "@", u->sun_path[0] ? u->sun_path : u->sun_path + 1);
-} else if (a->sa_family == AF_INET && len >= sizeof(sockaddr_in)) {
-const auto* in = reinterpret_cast<const sockaddr_in*>(a);
-const auto* b = reinterpret_cast<const unsigned char*>(&in->sin_addr);
-std::snprintf(where, sizeof where, "inet %u.%u.%u.%u:%u", b[0], b[1], b[2], b[3], ntohs(in->sin_port));
-} else {
-std::snprintf(where, sizeof where, "family %d", a->sa_family);
-}
-static std::mutex lock;
-static std::set<std::string> seen;
-std::lock_guard<std::mutex> guard(lock);
-if (seen.insert(where).second) log("stats: connect %s: %s", where, error ? std::strerror(error) : "ok");
-}
 static bool first_time(std::uint32_t nr, std::uint32_t what = 0) {
 static std::mutex lock;
 static std::set<std::pair<std::uint32_t, std::uint32_t>> seen;
@@ -964,15 +891,11 @@ std::lock_guard<std::mutex> g(lock);
 return seen.emplace(nr, what).second;
 }
 static bool host_allows_renameat2() {
-#ifdef __ANDROID__
 static const bool allowed = [] {
 char v[PROP_VALUE_MAX] = "";
 return __system_property_get("ro.build.version.sdk", v) > 0 && std::atoi(v) >= 30;
 }();
 return allowed;
-#else
-return true;
-#endif
 }
 std::uint32_t do_syscall(Thread& t, std::uint32_t nr) {
 Process& p = t.proc;
@@ -2207,7 +2130,6 @@ const int refused = property ? property_refused.load(std::memory_order_relaxed) 
 long r = refused ? -1 : blocking(t, kNoRestart, __NR_connect, sint(a0), was_moved ? reinterpret_cast<std::intptr_t>(&moved) : P(a1), moved_len);
 const int e = refused ? refused : r < 0 ? errno : 0;
 if (property && r < 0 && !refused && e != EINTR) property_refused.store(e, std::memory_order_relaxed);
-if (g_stats) note_connect(to, a2, e);
 return r < 0 ? err(e) : static_cast<std::uint32_t>(r);
 }
 case 284:

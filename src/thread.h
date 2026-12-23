@@ -28,6 +28,7 @@ std::uint64_t call(gaddr fn, const std::uint32_t* args, std::size_t count);
 std::uint64_t call(gaddr fn, std::initializer_list<std::uint32_t> args) { return call(fn, args.begin(), args.size()); }
 std::uint32_t arg(unsigned i);
 std::uint32_t call_reg(unsigned n);
+const std::uint32_t* call_regs();
 void enter_guest();
 void leave_guest();
 void wake_detached();
@@ -37,7 +38,6 @@ bool parked = false;
 static constexpr std::uint32_t kBusySyscall = 0x80000000, kBusyHost = 0x40000000;
 std::atomic<std::uint32_t> busy{0};
 std::array<std::uint32_t, 6> busy_args{};
-std::uint64_t n_syscalls = 0, n_host_calls = 0, n_native_calls = 0;
 std::array<std::uint32_t, 16>& regs() { return jit_->Regs(); }
 Dynarmic::A32::Jit& jit() { return *jit_; }
 void halt() { jit_->HaltExecution(); }

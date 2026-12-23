@@ -11,11 +11,17 @@ namespace arm32 {
 struct Words {
 Thread& t;
 unsigned i = 0;
-std::uint32_t u32() { return t.arg(i++); }
+const std::uint32_t* regs = t.call_regs();
+std::uint32_t u32() {
+if (i < 4) return regs[i++];
+const gaddr at = regs[13] + 8 + (i - 4) * 4;
+if (i++ == 4 || !(at & 0xfff)) return t.arg(i - 1);
+return *t.proc.mem.ptr<std::uint32_t>(at);
+}
 std::uint64_t u64() {
 if (i & 1) ++i;
-std::uint64_t lo = t.arg(i++);
-return lo | (std::uint64_t{t.arg(i++)} << 32);
+std::uint64_t lo = u32();
+return lo | (std::uint64_t{u32()} << 32);
 }
 };
 inline float as_float(std::uint32_t bits) {
@@ -37,8 +43,7 @@ gaddr arena_string(const char* s);
 void* gl_proc(const char* name);
 std::uint64_t gl_missing(const char* name);
 void gl_register();
-extern const char* const kGlNames[];
-extern const std::size_t kGlCount;
+const char* gl_name(unsigned index);
 #define ARM32_GL_SPECIALS(X)                                                                     \
 X(glGetString) X(glGetStringi) X(glGetIntegerv) X(glGetInteger64v) X(glMapBufferRange)       \
 X(glMapBufferRangeEXT) X(glMapBufferOES) X(glUnmapBuffer) X(glUnmapBufferOES)                \

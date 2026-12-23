@@ -204,7 +204,6 @@ return key + cpu;
 static bool g_merge_at_end = false;
 void open_kept_blocks(const Process& proc, const std::string& dir, const std::string& name, bool check, bool merge_at_end) {
 g_merge_at_end = merge_at_end;
-#if defined(__aarch64__)
 const std::string build = build_id();
 if (build.empty()) {
 log("arm32: code cache: off, the runtime has no build id");
@@ -238,10 +237,6 @@ line = "empty, this start's translations are kept";
 }
 log("arm32: code cache: %s", line.c_str());
 g_kept = kept;
-#else
-(void)proc, (void)dir, (void)name, (void)check, (void)merge_at_end;
-log("arm32: code cache: not on this host, which translates anew at every start");
-#endif
 }
 void flush_kept_blocks() {
 if (!g_kept) return;
@@ -368,7 +363,6 @@ from_timer.store(0);
 from_thread.store(0);
 suspend_saved_mask.reset();
 busy.store(0);
-n_syscalls = n_host_calls = n_native_calls = 0;
 guest_depth_ = 0;
 helper_active_.store(false);
 in_helper_ = helper_done_ = returned_ = false;
@@ -396,6 +390,7 @@ std::lock_guard<std::mutex> g(g_other_fns_lock);
 g_other_fns[number] = fn;
 }
 }
+const std::uint32_t* Thread::call_regs() { return t_call_regs ? t_call_regs : jit_->Regs().data(); }
 std::uint32_t Thread::call_reg(unsigned n) {
 return t_call_regs ? t_call_regs[n] : jit_->Regs()[n];
 }
@@ -410,7 +405,6 @@ if (pending_host_) {
 std::uint32_t number = pending_host_;
 pending_host_ = 0;
 HostFn fn = g_reentrant_fns[number - kReentrantBase];
-++n_host_calls;
 mark_busy(kBusyHost | number);
 std::array<std::uint32_t, 16> regs = jit_->Regs();
 const std::uint32_t* outer_regs = t_call_regs;
@@ -876,7 +870,6 @@ return;
 if (number >= kHostBase && number < kHostBase + kHostRange) {
 HostFn fn = g_host_fns[number - kHostBase];
 if (!fn) fatal("unknown host function", number);
-++n_host_calls;
 mark_busy(kBusyHost | number);
 std::uint64_t v = fn(*this);
 busy.store(0, std::memory_order_relaxed);
@@ -893,8 +886,6 @@ r[1] = static_cast<std::uint32_t>(v >> 32);
 return;
 }
 std::uint32_t first_arg = r[0];
-++n_syscalls;
-if (g_stats) note_syscall(number);
 mark_busy(kBusySyscall | number);
 call_skipped = false;
 std::uint32_t result = do_syscall(*this, number);
